@@ -2,7 +2,7 @@
 """Super-resolve one image with Kandinsky ImageSR 2.0.
 
 Example:
-    python scripts/run_inference.py --input input.png --output output.png --upscale-factor 4
+    python scripts/run_inference.py --input input.png --upscale-factor 4
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ import click
 import numpy as np
 import torch
 from loguru import logger
+from PIL import Image
 from pydantic import BaseModel, Field
 
 from kandinsky_image_sr import KandinskyImageSRPipeline
@@ -26,12 +27,22 @@ from kandinsky_image_sr.quantization import load_quantized_pipeline
 
 DEFAULT_MODEL = "kandinskylab/Kandinsky-ImageSR-2.0"
 
+_FORMAT_EXTENSIONS: dict[str, str] = {
+    "BMP": ".bmp",
+    "GIF": ".gif",
+    "JPEG": ".jpg",
+    "MPO": ".jpg",
+    "PNG": ".png",
+    "TIFF": ".tiff",
+    "WEBP": ".webp",
+}
+
 
 class InferenceConfig(BaseModel):
     """Settings for a single-image super-resolution run."""
 
     input_path: Path
-    output_path: Path
+    output_path: Path | None = None
     model: str = DEFAULT_MODEL
     upscale_factor: Literal[1, 2, 4] = 4
     creativity: int | None = Field(default=None, ge=0, le=8)
@@ -43,6 +54,51 @@ class InferenceConfig(BaseModel):
     cache_dir: Path | None = None
     overlap: float = DEFAULT_OVERLAP
     seed: int = 0
+
+
+def _is_writable_extension(suffix: str) -> bool:
+    if not suffix:
+        return False
+    ext = suffix.lower()
+    Image.preinit()
+    fmt = Image.EXTENSION.get(ext)
+    if fmt is None:
+        Image.init()
+        fmt = Image.EXTENSION.get(ext)
+    return fmt is not None and fmt in Image.SAVE
+
+
+def _extension_for_format(image_format: str | None) -> str:
+    if not image_format:
+        return ".png"
+    upper = image_format.upper()
+    if upper in _FORMAT_EXTENSIONS:
+        return _FORMAT_EXTENSIONS[upper]
+    Image.init()
+    if upper in Image.SAVE:
+        for ext, fmt in Image.registered_extensions().items():
+            if fmt == upper:
+                return ext
+    return ".png"
+
+
+def detect_image_format(path: Path) -> str | None:
+    """Read the image format of `path` using Pillow."""
+    with Image.open(path) as img:
+        return img.format
+
+
+def resolve_output_path(
+    input_path: Path,
+    output_path: Path | None,
+    upscale_factor: int,
+    input_format: str | None = None,
+) -> Path:
+    """Return `output_path` when given, or derive `<stem>_x<factor><ext>` alongside `input_path`."""
+    if output_path is not None:
+        return output_path
+    suffix = input_path.suffix if _is_writable_extension(input_path.suffix) else _extension_for_format(input_format)
+    return input_path.with_name(f"{input_path.stem}_x{upscale_factor}{suffix}")
 
 
 def seed_everything(seed: int) -> None:
@@ -82,8 +138,14 @@ def load_pipeline(config: InferenceConfig):
     return load_quantized_pipeline(config.model, config.transformer_weights, device)
 
 
-def run(config: InferenceConfig) -> None:
-    """Super-resolve `config.input_path` and save the result to `config.output_path`."""
+def run(config: InferenceConfig) -> Path:
+    """Super-resolve `config.input_path` and save the result to the resolved output path."""
+    output_path = resolve_output_path(
+        config.input_path,
+        config.output_path,
+        config.upscale_factor,
+        input_format=detect_image_format(config.input_path) if config.output_path is None else None,
+    )
     seed_everything(config.seed)
     pipe = load_pipeline(config)
     start = time.perf_counter()
@@ -97,18 +159,25 @@ def run(config: InferenceConfig) -> None:
         )
     image = result.images[0]
     logger.info("Upscaled x{} to {}x{} in {:.2f} s", config.upscale_factor, *image.size, time.perf_counter() - start)
-    config.output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
-    if config.output_path.suffix.lower() == ".png":
-        save_png(image, config.output_path)
+    if output_path.suffix.lower() == ".png":
+        save_png(image, output_path)
     else:
-        image.save(config.output_path)
-    logger.info("Saved {} in {:.2f} s", config.output_path, time.perf_counter() - start)
+        image.save(output_path)
+    logger.info("Saved {} in {:.2f} s", output_path, time.perf_counter() - start)
+    return output_path
 
 
 @click.command()
 @click.option("--input", "input_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True)
-@click.option("--output", "output_path", type=click.Path(dir_okay=False, path_type=Path), required=True)
+@click.option(
+    "--output",
+    "output_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Output image path. Defaults to `<input_stem>_x<upscale_factor><ext>` alongside the input.",
+)
 @click.option("--model", default=DEFAULT_MODEL, show_default=True, help="HF repo id or local bundle path.")
 @click.option("--upscale-factor", type=click.Choice(["1", "2", "4"]), default="4", show_default=True)
 @click.option("--creativity", type=click.IntRange(0, 8), default=None, help="Calibrated level 0..8.")

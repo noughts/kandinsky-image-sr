@@ -85,21 +85,22 @@ save_png(result.images[0], Path("output.png"))
 ### Command line
 
 ```bash
-python scripts/run_inference.py --input input.png --output output.png \
-  --upscale-factor 4 --creativity 4
+python scripts/run_inference.py --input input.png --upscale-factor 4 --creativity 4
 ```
+
+When `--output` is omitted (the default), the output is saved next to the input as `<input_stem>_x<upscale_factor><ext>` in the same image format (e.g. `input.jpg` -> `input_x4.jpg`, `input.png` -> `input_x4.png`). Pass `--output output.png` to specify a custom destination path or format.
 
 When `kandinsky-image-sr[mlx]` is installed and `--device mps` (the default) is used, the CLI automatically selects the **MLX + CoreML Apple Neural Engine** backend (`--backend auto`). On the first run, it builds a local block-streamed DiT cache and CoreML FP16 VAE packages under `~/.cache/kandinsky-image-sr/mlx` (customizable with `--cache-dir`).
 
 ```bash
 # Default: 4-bit block-streamed DiT on MLX GPU + FP16 VAE on Apple Neural Engine (~1.3 GB peak total memory)
-python scripts/run_inference.py --input input.png --output output.png --upscale-factor 4
+python scripts/run_inference.py --input input.png --upscale-factor 4
 
 # Full-precision BF16 block-streamed DiT on MLX GPU + Apple Neural Engine VAE
-python scripts/run_inference.py --input input.png --output output.png --upscale-factor 4 --precision bf16
+python scripts/run_inference.py --input input.png --upscale-factor 4 --precision bf16
 
 # Force the original PyTorch MPS/CPU backend
-python scripts/run_inference.py --input input.png --output output.png --upscale-factor 4 --backend torch
+python scripts/run_inference.py --input input.png --upscale-factor 4 --backend torch
 ```
 
 Or use the MLX + CoreML pipeline directly from Python:
