@@ -27,7 +27,7 @@ from PIL import Image
 from safetensors import safe_open
 
 from kandinsky_image_sr.image_processor import image_to_tensor, tensor_to_pil
-from kandinsky_image_sr.pipeline import DEFAULT_TIMESTEPS, KandinskyImageSROutput, resolve_timestep
+from kandinsky_image_sr.pipeline import DEFAULT_OVERLAP, DEFAULT_TIMESTEPS, KandinskyImageSROutput, resolve_timestep
 from kandinsky_image_sr.tiling import boundary_aware_window, pad_to_min_tile, tile_positions
 
 DEFAULT_CACHE_ROOT = Path.home() / ".cache" / "kandinsky-image-sr" / "mlx"
@@ -468,7 +468,6 @@ class KandinskyImageSRMLXPipeline:
         if 1 in self.upscale_factors:
             self.one_step_t_by_factor.setdefault("1", DEFAULT_TIMESTEPS[1])
         self.tile_size = int(model_index.get("tile_size", baked_latent_size * 8))
-        self.overlap = float(model_index.get("overlap", 0.25))
         scale_factor = tuple(float(v) for v in model_index.get("scale_factor", (1.0, 1.0, 1.0)))
 
         self.head = mx.load(str(dit_cache_dir / "head.safetensors"))
@@ -575,7 +574,7 @@ class KandinskyImageSRMLXPipeline:
         one_step_t: float | None = None,
         creativity: int | None = None,
         tile_size: int | None = None,
-        overlap: float | None = None,
+        overlap: float = DEFAULT_OVERLAP,
         output_type: str = "pil",
         return_dict: bool = True,
     ) -> KandinskyImageSROutput | tuple[Any]:
@@ -588,7 +587,7 @@ class KandinskyImageSRMLXPipeline:
             raise ValueError(f"this MLX/CoreML pipeline requires tile_size={self.tile_size}, got {tile_size}")
         if tile_size <= 0 or tile_size % upscale_factor:
             raise ValueError("tile_size must be positive and divisible by upscale_factor")
-        overlap = float(self.overlap if overlap is None else overlap)
+        overlap = float(overlap)
         if not 0.0 <= overlap < 1.0:
             raise ValueError("overlap must lie in [0, 1)")
 

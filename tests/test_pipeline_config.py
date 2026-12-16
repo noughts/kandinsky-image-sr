@@ -107,3 +107,8 @@ def test_model_dtype_follows_visual_path_for_mixed_precision_transformer() -> No
     vae.config.scaling_factor = 1.0
     pipe = KandinskyImageSRPipeline(transformer=transformer, vae=vae)
     assert pipe._model_dtype() == torch.bfloat16
+
+
+def test_default_overlap_is_008() -> None:
+    pipe = make_pipeline()
+    assert pipe.config.overlap == pytest.approx(0.08)

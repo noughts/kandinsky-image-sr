@@ -25,6 +25,7 @@ CREATIVITY_TIMESTEPS = {
     4: (0.17, 0.1885, 0.207, 0.2255, 0.244, 0.278, 0.312, 0.346, 0.38),
 }
 DEFAULT_TIMESTEPS = {factor: values[4] for factor, values in CREATIVITY_TIMESTEPS.items()}
+DEFAULT_OVERLAP = 0.08
 
 
 @dataclass
@@ -95,7 +96,7 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         upscale_factors: tuple[int, ...] | list[int] = (1, 2, 4),
         one_step_t_by_factor: dict[str, float] | None = None,
         tile_size: int = 1024,
-        overlap: float = 0.25,
+        overlap: float = DEFAULT_OVERLAP,
         text_sequence_length: int = 4,
         scale_factor: tuple[float, float, float] | list[float] = (1.0, 1.0, 1.0),
     ) -> None:
@@ -231,7 +232,7 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         one_step_t: float | None = None,
         creativity: int | None = None,
         tile_size: int | None = None,
-        overlap: float | None = None,
+        overlap: float = DEFAULT_OVERLAP,
         tile_batch_size: int = 1,
         output_type: str = "pil",
         return_dict: bool = True,
@@ -244,7 +245,7 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
             one_step_t: Raw flow timestep/strength in `(0, 1)`; defaults to the calibrated per-factor value.
             creativity: Calibrated level 0..8. Mutually exclusive with `one_step_t`.
             tile_size: Output tile side; defaults to 1024.
-            overlap: LQ tile overlap fraction; defaults to 0.25.
+            overlap: LQ tile overlap fraction; defaults to 0.08.
             tile_batch_size: Tiles evaluated together.
             output_type: `"pil"`, `"np"`, or `"pt"`.
             return_dict: Return a `KandinskyImageSROutput`; otherwise a one-item tuple.
@@ -257,7 +258,7 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         if tile_batch_size != 1 and getattr(self.transformer.config, "baked_visual_modulation", False):
             raise ValueError("The baked modulation bundle requires tile_batch_size=1")
         tile_size = int(tile_size or self.config.tile_size)
-        overlap = float(self.config.overlap if overlap is None else overlap)
+        overlap = float(overlap)
         if tile_size <= 0 or tile_size % upscale_factor:
             raise ValueError("tile_size must be positive and divisible by upscale_factor")
         baked_latent_size = getattr(self.transformer.config, "baked_latent_size", None)
