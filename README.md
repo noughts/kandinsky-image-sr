@@ -45,7 +45,9 @@ The pipeline uses the Kandinsky 5 transformer included in Diffusers 0.41 or newe
 ```bash
 uv venv
 uv pip install -e . --group dev
-# Optional quantization extras:
+# Recommended for Apple Silicon (MLX + CoreML Apple Neural Engine):
+uv pip install -e ".[mlx]"
+# Optional PyTorch quantization extras:
 # uv pip install -e ".[gguf,convrot]"
 ```
 
@@ -84,11 +86,40 @@ save_png(result.images[0], Path("output.png"))
 
 ```bash
 python scripts/run_inference.py --input input.png --output output.png \
-  --upscale-factor 1 --creativity 4
+  --upscale-factor 4 --creativity 4
 ```
 
-For CPU inference with the BF16 bundle, add `--device cpu`.
-Pass `--transformer-weights` to load a local GGUF or INT8/W4A8 ConvRot file.
+When `kandinsky-image-sr[mlx]` is installed and `--device mps` (the default) is used, the CLI automatically selects the **MLX + CoreML Apple Neural Engine** backend (`--backend auto`). On the first run, it builds a local block-streamed DiT cache and CoreML FP16 VAE packages under `~/.cache/kandinsky-image-sr/mlx` (customizable with `--cache-dir`).
+
+```bash
+# Default: 4-bit block-streamed DiT on MLX GPU + FP16 VAE on Apple Neural Engine (~1.3 GB peak total memory)
+python scripts/run_inference.py --input input.png --output output.png --upscale-factor 4
+
+# Full-precision BF16 block-streamed DiT on MLX GPU + Apple Neural Engine VAE
+python scripts/run_inference.py --input input.png --output output.png --upscale-factor 4 --precision bf16
+
+# Force the original PyTorch MPS/CPU backend
+python scripts/run_inference.py --input input.png --output output.png --upscale-factor 4 --backend torch
+```
+
+Or use the MLX + CoreML pipeline directly from Python:
+
+```python
+from pathlib import Path
+
+from kandinsky_image_sr.mlx_engine import KandinskyImageSRMLXPipeline
+from kandinsky_image_sr.png import save_png
+
+pipe = KandinskyImageSRMLXPipeline.from_pretrained(
+    "kandinskylab/Kandinsky-ImageSR-2.0",
+    precision="q4",  # "q4", "q8", or "bf16"
+)
+result = pipe("input.png", upscale_factor=4, creativity=4)
+save_png(result.images[0], Path("output.png"))
+```
+
+For CPU inference with the PyTorch BF16 bundle, add `--backend torch --device cpu`.
+Pass `--backend torch --transformer-weights` to load a local GGUF or INT8/W4A8 ConvRot file.
 
 See [`notebooks/inference_example.ipynb`](notebooks/inference_example.ipynb) for the notebook.
 

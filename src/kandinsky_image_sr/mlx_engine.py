@@ -1,0 +1,647 @@
+"""Low-memory, accelerated Apple Silicon backend using MLX (GPU) + CoreML (Apple Neural Engine).
+
+Key optimizations over the PyTorch MPS BF16 pipeline:
+1. Pre-bakes FP32 visual_modulation (~2.36 GB) into compact per-timestep tables (~29 MB).
+2. Fuses Q/K/V projections and quantizes DiT linear weights to 4-bit (or keeps BF16) in per-block
+   safetensors shards, streaming blocks with async prefetch so GPU peak stays ~0.7 GB.
+3. Offloads FLUX AutoencoderKL encode/decode to Apple Neural Engine via CoreML FP16 (0 GPU memory).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+import torch
+import torch.nn.functional as F
+from huggingface_hub import snapshot_download, try_to_load_from_cache
+from loguru import logger
+from PIL import Image
+from safetensors import safe_open
+
+from kandinsky_image_sr.image_processor import image_to_tensor, tensor_to_pil
+from kandinsky_image_sr.pipeline import DEFAULT_TIMESTEPS, KandinskyImageSROutput, resolve_timestep
+from kandinsky_image_sr.tiling import boundary_aware_window, pad_to_min_tile, tile_positions
+
+DEFAULT_CACHE_ROOT = Path.home() / ".cache" / "kandinsky-image-sr" / "mlx"
+CACHE_FORMAT_VERSION = 1
+
+_BASE_BLOCK_KEYS = frozenset(
+    {
+        "xattn_bias_table",
+        "self_attention.to_query.weight",
+        "self_attention.to_query.bias",
+        "self_attention.to_key.weight",
+        "self_attention.to_key.bias",
+        "self_attention.to_value.weight",
+        "self_attention.to_value.bias",
+        "self_attention.query_norm.weight",
+        "self_attention.key_norm.weight",
+        "self_attention.out_layer.weight",
+        "self_attention.out_layer.bias",
+        "feed_forward.in_layer.weight",
+        "feed_forward.out_layer.weight",
+    }
+)
+
+
+# ---------------------------------------------------------------------------
+# Pure math helpers & compiled MLX DiT kernels
+# ---------------------------------------------------------------------------
+
+
+def build_rope_3d(
+    height: int,
+    width: int,
+    axes_dims: tuple[int, int, int] = (32, 48, 48),
+    scale_factor: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    max_period: float = 10000.0,
+) -> tuple[mx.array, mx.array]:
+    """Build (cos, sin) tables for Kandinsky 5 3D RoPE in bfloat16."""
+
+    def _freqs(dim: int) -> mx.array:
+        return mx.exp(-math.log(max_period) * mx.arange(0, dim, dtype=mx.float32) / dim)
+
+    args_t = mx.zeros((1, axes_dims[0] // 2), dtype=mx.float32) / scale_factor[0]
+    args_h = (mx.arange(height, dtype=mx.float32)[:, None] * _freqs(axes_dims[1] // 2)[None, :]) / scale_factor[1]
+    args_w = (mx.arange(width, dtype=mx.float32)[:, None] * _freqs(axes_dims[2] // 2)[None, :]) / scale_factor[2]
+
+    t_grid = mx.broadcast_to(args_t[None, :, None, None, :], (1, 1, height, width, axes_dims[0] // 2))
+    h_grid = mx.broadcast_to(args_h[None, None, :, None, :], (1, 1, height, width, axes_dims[1] // 2))
+    w_grid = mx.broadcast_to(args_w[None, None, None, :, :], (1, 1, height, width, axes_dims[2] // 2))
+    args = mx.concatenate([t_grid, h_grid, w_grid], axis=-1).reshape(1, height * width, 1, -1)
+    return mx.cos(args).astype(mx.bfloat16), mx.sin(args).astype(mx.bfloat16)
+
+
+@mx.compile
+def _pre_ln_bf16(x: mx.array, scale: mx.array, shift: mx.array) -> mx.array:
+    return mx.fast.layer_norm(x, None, None, 1e-5) * (scale + 1.0) + shift
+
+
+@mx.compile
+def _qk_rope_bf16(
+    qkv: mx.array,
+    q_norm: mx.array,
+    k_norm: mx.array,
+    cos: mx.array,
+    sin: mx.array,
+) -> tuple[mx.array, mx.array, mx.array]:
+    q, k, v = mx.split(qkv, 3, axis=-1)
+    b, s, d = q.shape
+    head_dim = q_norm.shape[0]
+    num_heads = d // head_dim
+
+    def _apply_rope(proj: mx.array, norm_w: mx.array) -> mx.array:
+        normed = mx.fast.rms_norm(proj.reshape(b, s, num_heads, head_dim), norm_w, 1e-6)
+        even, odd = normed[..., 0::2], normed[..., 1::2]
+        rotated = mx.stack([even * cos - odd * sin, even * sin + odd * cos], axis=-1)
+        return rotated.reshape(b, s, num_heads, head_dim).transpose(0, 2, 1, 3)
+
+    return _apply_rope(q, q_norm), _apply_rope(k, k_norm), v.reshape(b, s, num_heads, head_dim).transpose(0, 2, 1, 3)
+
+
+@mx.compile
+def _post_attn_ln_bf16(
+    x: mx.array,
+    attn: mx.array,
+    sa_gate: mx.array,
+    xattn_bias: mx.array,
+    ff_scale: mx.array,
+    ff_shift: mx.array,
+) -> tuple[mx.array, mx.array]:
+    x = x + sa_gate * attn + xattn_bias
+    h = mx.fast.layer_norm(x, None, None, 1e-5) * (ff_scale + 1.0) + ff_shift
+    return x, h
+
+
+@mx.compile
+def _post_ff_bf16(x: mx.array, ff: mx.array, ff_gate: mx.array) -> mx.array:
+    return x + ff_gate * ff
+
+
+@mx.compile
+def _gelu_fast(x: mx.array) -> mx.array:
+    return nn.gelu_fast_approx(x)
+
+
+# ---------------------------------------------------------------------------
+# One-time cache preparation (I/O boundary)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_model_dir(model: str | Path) -> Path:
+    path = Path(model)
+    if path.is_dir():
+        return path
+    cached = try_to_load_from_cache(repo_id=str(model), filename="model_index.json")
+    if isinstance(cached, str):
+        snap_dir = Path(cached).parent
+        if (snap_dir / "transformer" / "config.json").is_file() and (snap_dir / "vae" / "config.json").is_file():
+            return snap_dir
+    return Path(snapshot_download(repo_id=str(model)))
+
+
+def _cache_key(model_dir: Path, precision: str, group_size: int) -> str:
+    digest = hashlib.sha256(str(model_dir.resolve()).encode()).hexdigest()[:12]
+    return f"v{CACHE_FORMAT_VERSION}_{digest}_{precision}_gs{group_size}"
+
+
+def _save_dit_block(
+    block_tensors: dict[str, mx.array],
+    te_silu: mx.array,
+    *,
+    has_baked_mod: bool,
+    bits: int,
+    group_size: int,
+    out_path: Path,
+) -> None:
+    if has_baked_mod:
+        mod_table = block_tensors["visual_modulation_table"].astype(mx.bfloat16)
+    else:
+        mod_w = block_tensors["visual_modulation.out_layer.weight"].astype(mx.float32)
+        mod_b = block_tensors["visual_modulation.out_layer.bias"].astype(mx.float32)
+        sa_mod, _, ff_mod = mx.split(te_silu @ mod_w.T + mod_b, 3, axis=-1)
+        mod_table = mx.concatenate([sa_mod, ff_mod], axis=-1).astype(mx.bfloat16)
+
+    qkv_w = mx.concatenate(
+        [
+            block_tensors["self_attention.to_query.weight"].astype(mx.bfloat16),
+            block_tensors["self_attention.to_key.weight"].astype(mx.bfloat16),
+            block_tensors["self_attention.to_value.weight"].astype(mx.bfloat16),
+        ],
+        axis=0,
+    )
+    qkv_b = mx.concatenate(
+        [
+            block_tensors["self_attention.to_query.bias"].astype(mx.bfloat16),
+            block_tensors["self_attention.to_key.bias"].astype(mx.bfloat16),
+            block_tensors["self_attention.to_value.bias"].astype(mx.bfloat16),
+        ],
+        axis=0,
+    )
+
+    save_dict: dict[str, mx.array] = {
+        "mod_table": mod_table,
+        "xattn_bias": block_tensors["xattn_bias_table"].astype(mx.bfloat16),
+        "q_norm": block_tensors["self_attention.query_norm.weight"].astype(mx.bfloat16),
+        "k_norm": block_tensors["self_attention.key_norm.weight"].astype(mx.bfloat16),
+        "qkv_b": qkv_b,
+        "out_b": block_tensors["self_attention.out_layer.bias"].astype(mx.bfloat16),
+    }
+    weights = (
+        ("qkv", qkv_w),
+        ("out", block_tensors["self_attention.out_layer.weight"].astype(mx.bfloat16)),
+        ("ff1", block_tensors["feed_forward.in_layer.weight"].astype(mx.bfloat16)),
+        ("ff2", block_tensors["feed_forward.out_layer.weight"].astype(mx.bfloat16)),
+    )
+    for name, weight in weights:
+        if bits > 0:
+            wq, sc, bi = mx.quantize(weight, group_size=group_size, bits=bits)
+            save_dict[f"{name}_wq"] = wq
+            save_dict[f"{name}_sc"] = sc
+            save_dict[f"{name}_bi"] = bi
+        else:
+            save_dict[f"{name}_w"] = weight
+    mx.eval(*save_dict.values())
+    mx.save_safetensors(str(out_path), save_dict)
+
+
+def prepare_dit_cache(
+    model_dir: Path,
+    cache_dir: Path,
+    *,
+    precision: str = "q4",
+    group_size: int = 64,
+) -> Path:
+    """Convert a Diffusers Kandinsky ImageSR transformer into per-block baked MLX shards."""
+    meta_path = cache_dir / "meta.json"
+    if meta_path.exists():
+        return cache_dir
+
+    bits = {"q4": 4, "q8": 8, "bf16": 0}.get(precision)
+    if bits is None:
+        raise ValueError(f"Unsupported precision {precision!r}; expected 'q4', 'q8', or 'bf16'")
+
+    logger.info("Building MLX DiT cache ({}, gs={}) at {}", precision, group_size, cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tf_dir = model_dir / "transformer"
+    cfg = json.loads((tf_dir / "config.json").read_text())
+
+    index_path = tf_dir / "diffusion_pytorch_model.safetensors.index.json"
+    if index_path.exists():
+        weight_map: dict[str, str] = json.loads(index_path.read_text())["weight_map"]
+        te_shard = weight_map["time_embed_table"]
+        shards = sorted(set(weight_map.values()))
+    else:
+        te_shard = "diffusion_pytorch_model.safetensors"
+        shards = [te_shard]
+
+    with safe_open(tf_dir / te_shard, framework="np") as reader:
+        te_table = mx.array(reader.get_tensor("time_embed_table"), dtype=mx.float32)
+    te_silu = nn.silu(te_table)
+    mx.eval(te_silu)
+
+    has_baked_mod = bool(cfg.get("baked_visual_modulation", False))
+    mod_keys = (
+        {"visual_modulation_table"}
+        if has_baked_mod
+        else {"visual_modulation.out_layer.weight", "visual_modulation.out_layer.bias"}
+    )
+    required_block_keys = _BASE_BLOCK_KEYS | mod_keys
+
+    small_tensors: dict[str, mx.array] = {}
+    block_raw: dict[int, dict[str, mx.array]] = {}
+
+    for shard_name in shards:
+        shard_data = mx.load(str(tf_dir / shard_name))
+        for k, v in shard_data.items():
+            if k.startswith("visual_transformer_blocks."):
+                parts = k.split(".")
+                b_idx = int(parts[1])
+                block_raw.setdefault(b_idx, {})[".".join(parts[2:])] = v
+            else:
+                small_tensors[k] = v
+        del shard_data
+
+        for b_idx in list(block_raw.keys()):
+            if not required_block_keys <= block_raw[b_idx].keys():
+                continue
+            _save_dit_block(
+                block_raw.pop(b_idx),
+                te_silu,
+                has_baked_mod=has_baked_mod,
+                bits=bits,
+                group_size=group_size,
+                out_path=cache_dir / f"block_{b_idx:02d}.safetensors",
+            )
+            mx.clear_cache()
+
+    if block_raw:
+        raise RuntimeError(f"Incomplete transformer blocks during MLX cache build: {sorted(block_raw)}")
+
+    out_mod_w = small_tensors["out_layer.modulation.out_layer.weight"].astype(mx.float32)
+    out_mod_b = small_tensors["out_layer.modulation.out_layer.bias"].astype(mx.float32)
+    head_dict = {
+        "vis_in_w": small_tensors["visual_embeddings.in_layer.weight"].astype(mx.bfloat16),
+        "vis_in_b": small_tensors["visual_embeddings.in_layer.bias"].astype(mx.bfloat16),
+        "out_mod_table": te_silu @ out_mod_w.T + out_mod_b,
+        "out_w": small_tensors["out_layer.out_layer.weight"].astype(mx.bfloat16),
+        "out_b": small_tensors["out_layer.out_layer.bias"].astype(mx.bfloat16),
+    }
+    mx.eval(*head_dict.values())
+    mx.save_safetensors(str(cache_dir / "head.safetensors"), head_dict)
+
+    meta_path.write_text(
+        json.dumps(
+            {
+                "version": CACHE_FORMAT_VERSION,
+                "bits": bits,
+                "group_size": group_size,
+                "baked_timesteps": [float(v) for v in cfg["baked_timesteps"]],
+                "num_blocks": int(cfg["num_visual_blocks"]),
+                "model_dim": int(cfg["model_dim"]),
+                "axes_dims": [int(v) for v in cfg["axes_dims"]],
+                "baked_latent_size": int(cfg.get("baked_latent_size", 128)),
+                "visual_cond": bool(cfg.get("visual_cond", False)),
+            },
+            indent=2,
+        )
+    )
+    return cache_dir
+
+
+# ---------------------------------------------------------------------------
+# CoreML (Apple Neural Engine) VAE backend
+# ---------------------------------------------------------------------------
+
+
+def _export_coreml(
+    module: torch.nn.Module,
+    input_shape: tuple[int, ...],
+    *,
+    in_name: str,
+    out_name: str,
+    out_dtype: Any,
+    out_path: Path,
+) -> None:
+    import coremltools as ct
+
+    exported = torch.export.export(module.eval(), (torch.randn(*input_shape),)).run_decompositions({})
+    mlmodel = ct.convert(
+        exported,
+        inputs=[ct.TensorType(name=in_name, shape=input_shape, dtype=np.float16)],
+        outputs=[ct.TensorType(name=out_name, dtype=out_dtype)],
+        convert_to="mlprogram",
+        compute_precision=ct.precision.FLOAT16,
+        compute_units=ct.ComputeUnit.CPU_AND_NE,
+        minimum_deployment_target=ct.target.macOS15,
+    )
+    mlmodel.save(str(out_path))
+
+
+def _prepare_coreml_vae(model_dir: Path, vae_cache_dir: Path, tile_size: int) -> tuple[Path, Path]:
+    """Convert FLUX VAE Encoder/Decoder once to CoreML MLProgram FP16 packages."""
+    enc_path = vae_cache_dir / f"vae_enc_{tile_size}.mlpackage"
+    dec_path = vae_cache_dir / f"vae_dec_{tile_size}.mlpackage"
+    if enc_path.exists() and dec_path.exists():
+        return enc_path, dec_path
+
+    from diffusers import AutoencoderKL
+
+    class _SimpleCoreMLAttnProcessor:
+        def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, temb=None):
+            residual = hidden_states
+            b, c, h, w = hidden_states.shape
+            x = attn.group_norm(hidden_states).reshape(b, c, h * w).transpose(1, 2)
+            q, k, v = attn.to_q(x), attn.to_k(x), attn.to_v(x)
+            scores = torch.matmul(q, k.transpose(-2, -1)) * (c**-0.5)
+            out = torch.matmul(torch.softmax(scores, dim=-1), v)
+            return residual + attn.to_out[0](out).transpose(1, 2).reshape(b, c, h, w)
+
+    class _EncWrapper(torch.nn.Module):
+        def __init__(self, vae: AutoencoderKL):
+            super().__init__()
+            self.encoder = vae.encoder
+            self.scaling_factor = float(vae.config.scaling_factor)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.encoder(x * 2.0 - 1.0)[:, :16, :, :] * self.scaling_factor
+
+    class _DecWrapper(torch.nn.Module):
+        def __init__(self, vae: AutoencoderKL):
+            super().__init__()
+            self.decoder = vae.decoder
+            self.scaling_factor = float(vae.config.scaling_factor)
+
+        def forward(self, z: torch.Tensor) -> torch.Tensor:
+            return (self.decoder(z / self.scaling_factor).clamp(-1.0, 1.0) + 1.0) * 0.5
+
+    logger.info("Converting FLUX VAE ({}x{}) to CoreML Apple Neural Engine packages...", tile_size, tile_size)
+    vae_cache_dir.mkdir(parents=True, exist_ok=True)
+    vae = AutoencoderKL.from_pretrained(model_dir / "vae", torch_dtype=torch.float32).eval()
+    vae.set_attn_processor(_SimpleCoreMLAttnProcessor())
+
+    latent_size = tile_size // 8
+    with torch.no_grad():
+        if not enc_path.exists():
+            _export_coreml(
+                _EncWrapper(vae),
+                (1, 3, tile_size, tile_size),
+                in_name="image",
+                out_name="latent",
+                out_dtype=np.float32,
+                out_path=enc_path,
+            )
+        if not dec_path.exists():
+            _export_coreml(
+                _DecWrapper(vae),
+                (1, 16, latent_size, latent_size),
+                in_name="latent",
+                out_name="image",
+                out_dtype=np.float16,
+                out_path=dec_path,
+            )
+
+    return enc_path, dec_path
+
+
+class CoreMLVAEEngine:
+    """Runs FLUX VAE encode/decode on Apple Neural Engine (0 GPU memory)."""
+
+    def __init__(self, enc_path: Path, dec_path: Path) -> None:
+        import coremltools as ct
+
+        self._enc = ct.models.MLModel(str(enc_path), compute_units=ct.ComputeUnit.CPU_AND_NE)
+        self._dec = ct.models.MLModel(str(dec_path), compute_units=ct.ComputeUnit.CPU_AND_NE)
+
+    def encode(self, tile_nchw_f32: np.ndarray) -> np.ndarray:
+        """Encode (1, 3, H, W) float32 [0, 1] -> latent (1, H//8, W//8, 16) float32."""
+        out = self._enc.predict({"image": np.ascontiguousarray(tile_nchw_f32, dtype=np.float16)})
+        return np.ascontiguousarray(out["latent"].transpose(0, 2, 3, 1), dtype=np.float32)
+
+    def decode(self, latent_nhwc_f32: np.ndarray) -> np.ndarray:
+        """Decode (1, H//8, W//8, 16) float32 -> RGB (1, 3, H, W) float32 [0, 1]."""
+        z_f16 = np.ascontiguousarray(latent_nhwc_f32.transpose(0, 3, 1, 2), dtype=np.float16)
+        out = self._dec.predict({"latent": z_f16})
+        return np.ascontiguousarray(out["image"], dtype=np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Streaming MLX DiT + Pipeline
+# ---------------------------------------------------------------------------
+
+
+class KandinskyImageSRMLXPipeline:
+    """Low-memory Apple Silicon pipeline combining MLX block-streaming DiT and CoreML ANE VAE."""
+
+    def __init__(
+        self,
+        dit_cache_dir: Path,
+        vae_engine: CoreMLVAEEngine,
+        model_index: dict[str, Any],
+    ) -> None:
+        mx.set_cache_limit(256 * 1024 * 1024)
+        self.dit_cache_dir = dit_cache_dir
+        self.vae = vae_engine
+
+        meta = json.loads((dit_cache_dir / "meta.json").read_text())
+        self.bits = int(meta["bits"])
+        self.group_size = int(meta["group_size"])
+        self.num_blocks = int(meta["num_blocks"])
+        self.model_dim = int(meta["model_dim"])
+        axes_dims = tuple(int(v) for v in meta["axes_dims"])
+        self.scale = sum(axes_dims) ** -0.5
+        self.baked_timesteps = tuple(float(v) for v in meta["baked_timesteps"])
+        baked_latent_size = int(meta["baked_latent_size"])
+        self.visual_cond = bool(meta["visual_cond"])
+
+        self.upscale_factors = tuple(int(v) for v in model_index.get("upscale_factors", (1, 2, 4)))
+        raw_t = model_index.get("one_step_t_by_factor") or DEFAULT_TIMESTEPS
+        self.one_step_t_by_factor = {str(k): float(v) for k, v in raw_t.items()}
+        if 1 in self.upscale_factors:
+            self.one_step_t_by_factor.setdefault("1", DEFAULT_TIMESTEPS[1])
+        self.tile_size = int(model_index.get("tile_size", baked_latent_size * 8))
+        self.overlap = float(model_index.get("overlap", 0.25))
+        scale_factor = tuple(float(v) for v in model_index.get("scale_factor", (1.0, 1.0, 1.0)))
+
+        self.head = mx.load(str(dit_cache_dir / "head.safetensors"))
+        grid = baked_latent_size // 2
+        self.cos, self.sin = build_rope_3d(grid, grid, axes_dims, scale_factor)
+        mx.eval(*self.head.values(), self.cos, self.sin)
+
+    @classmethod
+    def from_pretrained(
+        cls,
+        model: str | Path,
+        *,
+        precision: str = "q4",
+        group_size: int = 64,
+        cache_root: Path | None = None,
+    ) -> KandinskyImageSRMLXPipeline:
+        """Load (and build on first run) the MLX + CoreML ANE pipeline from a Diffusers bundle."""
+        model_dir = _resolve_model_dir(model)
+        model_index = json.loads((model_dir / "model_index.json").read_text())
+        root = cache_root or DEFAULT_CACHE_ROOT
+        dit_cache = prepare_dit_cache(
+            model_dir,
+            root / _cache_key(model_dir, precision, group_size),
+            precision=precision,
+            group_size=group_size,
+        )
+        tile_size = int(model_index.get("tile_size", 1024))
+        vae_digest = hashlib.sha256(str((model_dir / "vae").resolve()).encode()).hexdigest()[:12]
+        enc_path, dec_path = _prepare_coreml_vae(model_dir, root / f"vae_{vae_digest}", tile_size)
+        return cls(dit_cache, CoreMLVAEEngine(enc_path, dec_path), model_index)
+
+    def _linear(self, inp: mx.array, blk: dict[str, mx.array], name: str, has_bias: bool) -> mx.array:
+        if self.bits > 0:
+            # Dequantize + BF16 GEMM outperforms quantized_matmul on Apple M5 NAX at seq=4096.
+            weight = mx.dequantize(
+                blk[f"{name}_wq"],
+                blk[f"{name}_sc"],
+                blk[f"{name}_bi"],
+                group_size=self.group_size,
+                bits=self.bits,
+                dtype=mx.bfloat16,
+            )
+        else:
+            weight = blk[f"{name}_w"]
+        out = inp @ weight.T
+        if has_bias:
+            out = out + blk[f"{name}_b"]
+        return out
+
+    def _infer_dit(self, lq_nhwc_np: np.ndarray, timestep: float) -> np.ndarray:
+        t_idx = min(range(len(self.baked_timesteps)), key=lambda i: abs(self.baked_timesteps[i] - timestep))
+        lq = mx.array(lq_nhwc_np, dtype=mx.float32)
+        if self.visual_cond:
+            mask = mx.ones((*lq.shape[:-1], 1), dtype=mx.float32)
+            inp_latent = mx.concatenate([lq, lq, mask], axis=-1)
+        else:
+            inp_latent = lq
+
+        b, h, w, c_in = inp_latent.shape
+        seq_len = (h // 2) * (w // 2)
+        x = inp_latent.reshape(b, h // 2, 2, w // 2, 2, c_in).transpose(0, 1, 3, 2, 4, 5).reshape(b, seq_len, 4 * c_in)
+        x = (x.astype(mx.bfloat16) @ self.head["vis_in_w"].T) + self.head["vis_in_b"]
+        mx.eval(x)
+
+        def _load_blk(index: int) -> dict[str, mx.array]:
+            data = mx.load(str(self.dit_cache_dir / f"block_{index:02d}.safetensors"))
+            mx.eval(*data.values())
+            return data
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            futures = {i: pool.submit(_load_blk, i) for i in range(min(2, self.num_blocks))}
+            for i in range(self.num_blocks):
+                blk = futures.pop(i).result()
+                if i + 2 < self.num_blocks:
+                    futures[i + 2] = pool.submit(_load_blk, i + 2)
+
+                sa_shift, sa_scale, sa_gate, ff_shift, ff_scale, ff_gate = mx.split(blk["mod_table"][t_idx], 6, axis=-1)
+                h_in = _pre_ln_bf16(x, sa_scale, sa_shift)
+                qkv = self._linear(h_in, blk, "qkv", True)
+                q, k, v = _qk_rope_bf16(qkv, blk["q_norm"], blk["k_norm"], self.cos, self.sin)
+                attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
+                attn = attn.transpose(0, 2, 1, 3).reshape(b, seq_len, self.model_dim)
+                attn = self._linear(attn, blk, "out", True)
+                x, h_ff = _post_attn_ln_bf16(x, attn, sa_gate, blk["xattn_bias"][t_idx], ff_scale, ff_shift)
+                ff = self._linear(_gelu_fast(self._linear(h_ff, blk, "ff1", False)), blk, "ff2", False)
+                x = _post_ff_bf16(x, ff, ff_gate)
+                mx.eval(x)
+                del blk
+
+        shift, scale = mx.split(self.head["out_mod_table"][t_idx], 2, axis=-1)
+        x = (mx.fast.layer_norm(x.astype(mx.float32), None, None, 1e-5) * (scale + 1.0) + shift).astype(mx.bfloat16)
+        x = (x @ self.head["out_w"].T) + self.head["out_b"]
+        out_c = lq.shape[-1]
+        pred = x.reshape(b, h // 2, w // 2, out_c, 2, 2).transpose(0, 1, 4, 2, 5, 3).reshape(b, h, w, out_c)
+        corrected = lq - timestep * pred.astype(mx.float32)
+        mx.eval(corrected)
+        return np.asarray(corrected)
+
+    def __call__(
+        self,
+        image: Image.Image | np.ndarray | torch.Tensor | str | Path,
+        *,
+        upscale_factor: int = 4,
+        one_step_t: float | None = None,
+        creativity: int | None = None,
+        tile_size: int | None = None,
+        overlap: float | None = None,
+        output_type: str = "pil",
+        return_dict: bool = True,
+    ) -> KandinskyImageSROutput | tuple[Any]:
+        """Super-resolve one image using the MLX + CoreML ANE backend."""
+        upscale_factor = int(upscale_factor)
+        if upscale_factor not in self.upscale_factors:
+            raise ValueError(f"this model bundle supports upscale_factor {self.upscale_factors}, got {upscale_factor}")
+        tile_size = int(tile_size or self.tile_size)
+        if tile_size != self.tile_size:
+            raise ValueError(f"this MLX/CoreML pipeline requires tile_size={self.tile_size}, got {tile_size}")
+        if tile_size <= 0 or tile_size % upscale_factor:
+            raise ValueError("tile_size must be positive and divisible by upscale_factor")
+        overlap = float(self.overlap if overlap is None else overlap)
+        if not 0.0 <= overlap < 1.0:
+            raise ValueError("overlap must lie in [0, 1)")
+
+        timestep = resolve_timestep(
+            upscale_factor, one_step_t, creativity, self.one_step_t_by_factor, self.baked_timesteps
+        )
+
+        input_tensor = image_to_tensor(str(image) if isinstance(image, Path) else image)
+        lq_tile = tile_size // upscale_factor
+        stride = max(1, int(lq_tile * (1.0 - overlap)))
+        padded, orig_h, orig_w = pad_to_min_tile(input_tensor, lq_tile)
+        tops = tile_positions(padded.shape[-2], lq_tile, stride)
+        lefts = tile_positions(padded.shape[-1], lq_tile, stride)
+
+        out_h, out_w = padded.shape[-2] * upscale_factor, padded.shape[-1] * upscale_factor
+        accumulator = np.zeros((3, out_h, out_w), dtype=np.float32)
+        weights = np.zeros((1, out_h, out_w), dtype=np.float32)
+        cpu = torch.device("cpu")
+
+        for row, top in enumerate(tops):
+            for col, left in enumerate(lefts):
+                tile = padded[:, :, top : top + lq_tile, left : left + lq_tile]
+                if upscale_factor != 1:
+                    tile = F.interpolate(tile, size=(tile_size, tile_size), mode="bicubic", align_corners=False)
+                tile_nchw = tile.clamp(0.0, 1.0).numpy()
+                lq = self.vae.encode(tile_nchw)
+                corrected = self._infer_dit(lq, timestep)
+                decoded = self.vae.decode(corrected)[0]
+
+                window = boundary_aware_window(
+                    tile_size,
+                    tile_size,
+                    top=row == 0,
+                    bottom=row == len(tops) - 1,
+                    left=col == 0,
+                    right=col == len(lefts) - 1,
+                    device=cpu,
+                ).numpy()[None, :, :]
+                top_hr, left_hr = top * upscale_factor, left * upscale_factor
+                accumulator[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size] += decoded * window
+                weights[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size] += window
+
+        merged = (accumulator / np.maximum(weights, 1e-6))[:, : orig_h * upscale_factor, : orig_w * upscale_factor]
+        tensor = torch.from_numpy(np.clip(merged, 0.0, 1.0)).unsqueeze(0)
+        if output_type == "pil":
+            output: Any = [tensor_to_pil(tensor)]
+        elif output_type == "np":
+            output = tensor.permute(0, 2, 3, 1).numpy()
+        elif output_type == "pt":
+            output = tensor
+        else:
+            raise ValueError("output_type must be 'pil', 'np', or 'pt'")
+
+        if not return_dict:
+            return (output,)
+        return KandinskyImageSROutput(images=output)

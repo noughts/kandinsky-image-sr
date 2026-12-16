@@ -30,6 +30,7 @@ dependencies = [
 convert = ["omegaconf>=2.3", "PyYAML>=6.0"]
 gguf = ["gguf>=0.19,<1"]
 convrot = ["comfy-kitchen>=0.2.42,<1"]
+mlx = ["mlx>=0.25", "coremltools>=8.0"]
 
 [dependency-groups]
 dev = [

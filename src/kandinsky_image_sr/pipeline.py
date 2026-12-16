@@ -34,6 +34,43 @@ class KandinskyImageSROutput(BaseOutput):
     images: list[Image.Image] | np.ndarray | torch.Tensor
 
 
+def resolve_timestep(
+    upscale_factor: int,
+    one_step_t: float | None,
+    creativity: int | None,
+    one_step_t_by_factor: dict[str, float],
+    baked_timesteps: tuple[float, ...] | list[float] | None,
+) -> float:
+    """Resolve and validate the scalar flow timestep for an ImageSR inference call."""
+    if one_step_t is not None and creativity is not None:
+        raise ValueError("one_step_t and creativity are mutually exclusive")
+    if creativity is not None:
+        if type(creativity) is not int or not 0 <= creativity <= 8:
+            raise ValueError(f"creativity must be an integer from 0 to 8, got {creativity!r}")
+        values = CREATIVITY_TIMESTEPS.get(upscale_factor)
+        if values is None:
+            raise ValueError("creativity presets are available only for x1, x2 and x4")
+        # The first x1 bundle recorded its default before the presets were recalibrated.
+        if upscale_factor == 1 and one_step_t_by_factor.get("1") == LEGACY_X1_CREATIVITY_TIMESTEPS[4]:
+            values = LEGACY_X1_CREATIVITY_TIMESTEPS
+        timestep = values[creativity]
+    elif one_step_t is None:
+        try:
+            timestep = float(one_step_t_by_factor[str(upscale_factor)])
+        except KeyError as error:
+            raise ValueError(f"no default timestep configured for x{upscale_factor}") from error
+    else:
+        timestep = float(one_step_t)
+    if not 0.0 < timestep < 1.0:
+        raise ValueError(f"one_step_t must lie in (0, 1), got {timestep}")
+    if baked_timesteps is not None and not any(abs(timestep - float(value)) <= 1e-6 for value in baked_timesteps):
+        raise ValueError(
+            f"one_step_t={timestep} is not present in this baked model; "
+            f"available values: {[float(value) for value in baked_timesteps]}"
+        )
+    return timestep
+
+
 def _chunks(items: list[tuple[int, int]], size: int) -> Iterator[list[tuple[int, int]]]:
     for start in range(0, len(items), size):
         yield items[start : start + size]
@@ -89,29 +126,13 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
             raise ValueError(f"no default timestep configured for x{upscale_factor}") from error
 
     def _resolve_timestep(self, upscale_factor: int, one_step_t: float | None, creativity: int | None) -> float:
-        if one_step_t is not None and creativity is not None:
-            raise ValueError("one_step_t and creativity are mutually exclusive")
-        if creativity is not None:
-            if type(creativity) is not int or not 0 <= creativity <= 8:
-                raise ValueError(f"creativity must be an integer from 0 to 8, got {creativity!r}")
-            values = CREATIVITY_TIMESTEPS.get(upscale_factor)
-            if values is None:
-                raise ValueError("creativity presets are available only for x1, x2 and x4")
-            # The first x1 bundle recorded its default before the presets were recalibrated.
-            if upscale_factor == 1 and self.config.one_step_t_by_factor.get("1") == LEGACY_X1_CREATIVITY_TIMESTEPS[4]:
-                values = LEGACY_X1_CREATIVITY_TIMESTEPS
-            timestep = values[creativity]
-        else:
-            timestep = self.default_timestep(upscale_factor) if one_step_t is None else float(one_step_t)
-        if not 0.0 < timestep < 1.0:
-            raise ValueError(f"one_step_t must lie in (0, 1), got {timestep}")
-        baked_timesteps = getattr(self.transformer.config, "baked_timesteps", None)
-        if baked_timesteps is not None and not any(abs(timestep - float(value)) <= 1e-6 for value in baked_timesteps):
-            raise ValueError(
-                f"one_step_t={timestep} is not present in this baked model; "
-                f"available values: {[float(value) for value in baked_timesteps]}"
-            )
-        return timestep
+        return resolve_timestep(
+            upscale_factor,
+            one_step_t,
+            creativity,
+            self.config.one_step_t_by_factor,
+            getattr(self.transformer.config, "baked_timesteps", None),
+        )
 
     def _model_dtype(self) -> torch.dtype:
         # Kandinsky 5 intentionally keeps time/modulation parameters in FP32 while the
