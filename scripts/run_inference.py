@@ -7,6 +7,7 @@ Example:
 
 from __future__ import annotations
 
+import importlib.util
 import random
 import time
 from pathlib import Path
@@ -36,6 +37,9 @@ class InferenceConfig(BaseModel):
     one_step_t: float | None = None
     transformer_weights: Path | None = None
     device: str = "mps"
+    backend: Literal["auto", "mlx", "torch"] = "auto"
+    precision: Literal["q4", "q8", "bf16"] = "q4"
+    cache_dir: Path | None = None
     overlap: float | None = None
     seed: int = 0
 
@@ -47,8 +51,30 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
 
 
-def load_pipeline(config: InferenceConfig) -> KandinskyImageSRPipeline:
-    """Load the pipeline in bfloat16 on the requested device."""
+def _should_use_mlx(config: InferenceConfig) -> bool:
+    if config.backend == "torch":
+        return False
+    if config.backend == "mlx":
+        if config.transformer_weights is not None:
+            raise ValueError("--transformer-weights is only supported with --backend torch")
+        return True
+    # auto: prefer MLX + CoreML ANE on MPS when no custom PyTorch weights are passed and packages are installed
+    if config.device != "mps" or config.transformer_weights is not None:
+        return False
+    return importlib.util.find_spec("mlx.core") is not None and importlib.util.find_spec("coremltools") is not None
+
+
+def load_pipeline(config: InferenceConfig):
+    """Load the MLX+ANE or PyTorch pipeline according to `config`."""
+    if _should_use_mlx(config):
+        from kandinsky_image_sr.mlx_engine import KandinskyImageSRMLXPipeline
+
+        logger.info("Using MLX + CoreML ANE backend (precision={})", config.precision)
+        return KandinskyImageSRMLXPipeline.from_pretrained(
+            config.model,
+            precision=config.precision,
+            cache_root=config.cache_dir,
+        )
     device = torch.device(config.device)
     if config.transformer_weights is None:
         return KandinskyImageSRPipeline.from_pretrained(config.model, dtype=torch.bfloat16).to(device)
@@ -92,6 +118,26 @@ def run(config: InferenceConfig) -> None:
     help="ImageSR GGUF or INT8/W4A8 ConvRot file.",
 )
 @click.option("--device", default="mps", show_default=True)
+@click.option(
+    "--backend",
+    type=click.Choice(["auto", "mlx", "torch"]),
+    default="auto",
+    show_default=True,
+    help="Inference backend: 'mlx' uses MLX block-streaming DiT + CoreML ANE VAE.",
+)
+@click.option(
+    "--precision",
+    type=click.Choice(["q4", "q8", "bf16"]),
+    default="q4",
+    show_default=True,
+    help="DiT weight precision for the MLX backend.",
+)
+@click.option(
+    "--cache-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=None,
+    help="Directory for cached MLX/CoreML weights.",
+)
 @click.option("--overlap", type=click.FloatRange(0, 1, max_open=True), help="Overlap fraction. Defaults to the model.")
 @click.option("--seed", type=int, default=0, show_default=True)
 def main(**options: object) -> None:

@@ -21,6 +21,20 @@ from diffusers.models.transformers.transformer_kandinsky import (
 )
 
 
+class _MPSSafeLayerNorm(nn.LayerNorm):
+    """Non-affine LayerNorm that avoids the macOS 27 Metal assertion on null weight/bias buffers."""
+
+    def __init__(self, normalized_shape: int, eps: float = 1e-5) -> None:
+        super().__init__(normalized_shape, eps=eps, elementwise_affine=False)
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if input.device.type == "mps":
+            diff = input - input.mean(dim=-1, keepdim=True)
+            var = diff.pow(2).mean(dim=-1, keepdim=True)
+            return diff * torch.rsqrt(var + self.eps)
+        return super().forward(input)
+
+
 class KandinskyImageSRBakedBlock(nn.Module):
     """Kandinsky 5 visual block with zero-text cross-attention replaced by a table."""
 
@@ -37,9 +51,9 @@ class KandinskyImageSRBakedBlock(nn.Module):
         self.visual_modulation = None if baked_visual_modulation else Kandinsky5Modulation(time_dim, model_dim, 9)
         table = torch.zeros(num_timesteps, 6 * model_dim, dtype=torch.bfloat16) if baked_visual_modulation else None
         self.register_buffer("visual_modulation_table", table)
-        self.self_attention_norm = nn.LayerNorm(model_dim, elementwise_affine=False)
+        self.self_attention_norm = _MPSSafeLayerNorm(model_dim)
         self.self_attention = Kandinsky5Attention(model_dim, head_dim)
-        self.feed_forward_norm = nn.LayerNorm(model_dim, elementwise_affine=False)
+        self.feed_forward_norm = _MPSSafeLayerNorm(model_dim)
         self.feed_forward = Kandinsky5FeedForward(model_dim, ff_dim)
         self.register_buffer("xattn_bias_table", torch.zeros(num_timesteps, model_dim, dtype=torch.float32))
 
@@ -135,6 +149,7 @@ class KandinskyImageSRBakedTransformer3DModel(ModelMixin, ConfigMixin):
             ]
         )
         self.out_layer = Kandinsky5OutLayer(model_dim, time_dim, out_visual_dim, patch_size)
+        self.out_layer.norm = _MPSSafeLayerNorm(model_dim, eps=self.out_layer.norm.eps)
         self.register_buffer("time_embed_table", torch.zeros(len(self.baked_timesteps), time_dim, dtype=torch.float32))
 
     @torch.no_grad()
