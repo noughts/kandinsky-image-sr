@@ -1,4 +1,4 @@
-"""Export the ImageSR transformer as GGUF Q8_0, INT8 ConvRot, W4A8 ConvRot or TorchAO FP8."""
+"""Export the ImageSR transformer as GGUF Q8_0, INT8 ConvRot or W4A8 ConvRot."""
 
 from __future__ import annotations
 
@@ -61,7 +61,7 @@ def export_gguf(source: Path, output: Path) -> None:
 
 
 @torch.no_grad()
-def export_convrot(source: Path, output: Path, *, w4a8: bool = False) -> None:
+def export_convrot(source: Path, output: Path, *, w4a8: bool = False, device: str = "mps") -> None:
     from comfy_kitchen import registry
     from comfy_kitchen.tensor import TensorWiseINT8Layout
     from safetensors.torch import save_file
@@ -84,10 +84,9 @@ def export_convrot(source: Path, output: Path, *, w4a8: bool = False) -> None:
                 if w4a8:
                     from comfy_kitchen.tensor import AsymW4A8Int8Layout
 
-                    # Symmetric grouped weights keep the runtime on the INT8 GEMM path.
                     with registry.use_backend("eager"):
                         data, params = AsymW4A8Int8Layout.quantize(
-                            weight.to(device="cuda", dtype=torch.bfloat16),
+                            weight.to(device=device, dtype=torch.bfloat16),
                             group_size=16,
                             convrot_groupsize=256,
                             codebook=True,
@@ -100,10 +99,9 @@ def export_convrot(source: Path, output: Path, *, w4a8: bool = False) -> None:
                     group = next((size for size in (256, 64, 16) if weight.shape[1] % size == 0), None)
                     if group is None:
                         raise ValueError(f"No supported ConvRot group size for {name} with shape {tuple(weight.shape)}")
-                    # FP32 reference rotation works with PyTorch cu12x.
                     with registry.use_backend("eager"):
                         data, params = TensorWiseINT8Layout.quantize(
-                            weight.to(device="cuda", dtype=torch.float32),
+                            weight.to(device=device, dtype=torch.float32),
                             per_channel=True,
                             convrot=True,
                             convrot_groupsize=group,
@@ -120,28 +118,12 @@ def export_convrot(source: Path, output: Path, *, w4a8: bool = False) -> None:
         path.replace(output)
 
 
-def export_fp8(source: Path, output: Path) -> None:
-    from diffusers import TorchAoConfig
-    from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerTensor
-
-    config = TorchAoConfig(
-        Float8DynamicActivationFloat8WeightConfig(granularity=PerTensor()),
-        modules_to_not_convert=["visual_embeddings", "out_layer"],
-    )
-    model = KandinskyImageSRBakedTransformer3DModel.from_pretrained(
-        source, subfolder="transformer", dtype=torch.bfloat16, device_map={"": "cuda"}, quantization_config=config
-    )
-    with TemporaryDirectory(dir=output.parent) as temporary:
-        path = Path(temporary) / output.name
-        model.save_pretrained(path, safe_serialization=True, max_shard_size="20GB")
-        path.rename(output)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("format", choices=("q8_0", "int8_convrot", "w4a8_convrot", "fp8"))
+    parser.add_argument("format", choices=("q8_0", "int8_convrot", "w4a8_convrot"))
     parser.add_argument("--source", type=Path, required=True, help="Local Diffusers ImageSR snapshot")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--device", default="mps")
     args = parser.parse_args()
     if args.output.exists():
         parser.error(f"output already exists: {args.output}")
@@ -150,14 +132,10 @@ def main() -> None:
         if args.output.suffix.lower() != ".gguf":
             parser.error("q8_0 requires a .gguf output file")
         export_gguf(args.source, args.output)
-    elif args.format in ("int8_convrot", "w4a8_convrot"):
+    else:
         if args.output.suffix.lower() != ".safetensors":
             parser.error(f"{args.format} requires a .safetensors output file")
-        if not torch.cuda.is_available():
-            parser.error(f"{args.format} export requires CUDA")
-        export_convrot(args.source, args.output, w4a8=args.format == "w4a8_convrot")
-    else:
-        export_fp8(args.source, args.output)
+        export_convrot(args.source, args.output, w4a8=args.format == "w4a8_convrot", device=args.device)
 
 
 if __name__ == "__main__":

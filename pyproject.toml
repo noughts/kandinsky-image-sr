@@ -28,12 +28,7 @@ dependencies = [
 
 [project.optional-dependencies]
 convert = ["omegaconf>=2.3", "PyYAML>=6.0"]
-# FlashAttention-2 (built from source, needs nvcc). Opt in at runtime with
-# pipe.transformer.set_attention_backend("flash"); the default is PyTorch SDPA.
-flash = ["flash-attn>=2.6.3"]
-flash3 = ["kernels>=0.19,<1"]
 gguf = ["gguf>=0.19,<1"]
-fp8 = ["torchao>=0.16,<0.17"]
 convrot = ["comfy-kitchen>=0.2.42,<1"]
 
 [dependency-groups]
@@ -42,15 +37,6 @@ dev = [
   "pytest-cov>=5.0",
   "ruff>=0.11",
 ]
-
-[tool.uv]
-# flash-attn must NOT build in an isolated env: its build-system.requires pull torch
-# (gigabytes) and can hang. With isolation off, the real build needs are supplied
-# via extra-build-dependencies below.
-no-build-isolation-package = ["flash-attn"]
-
-[tool.uv.extra-build-dependencies]
-flash-attn = ["torch>=2.6", "setuptools", "packaging", "ninja"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/kandinsky_image_sr"]

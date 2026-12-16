@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, ClassVar
@@ -89,25 +88,6 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         except KeyError as error:
             raise ValueError(f"no default timestep configured for x{upscale_factor}") from error
 
-    @staticmethod
-    def _compile_vae_component(component: torch.nn.Module, autotune: bool) -> None:
-        if autotune:
-            component.forward = torch.compile(component.forward, dynamic=False, mode="max-autotune-no-cudagraphs")
-        else:
-            component.forward = torch.compile(component.forward, dynamic=False, options={"triton.cudagraphs": False})
-
-    def compile_vae_decoder(self, *, autotune: bool = False) -> None:
-        """Compile VAE decoding for repeated inference with a fixed tile shape."""
-        self._compile_vae_component(self.vae.decoder, autotune)
-
-    def compile_vae_encoder(self, *, autotune: bool = False) -> None:
-        """Compile VAE encoding for repeated inference with a fixed tile shape."""
-        self._compile_vae_component(self.vae.encoder, autotune)
-
-    def compile_transformer_blocks(self) -> None:
-        """Compile the repeated DiT blocks for steady-state inference."""
-        self.transformer.compile_repeated_blocks(fullgraph=True, dynamic=False, options={"triton.cudagraphs": False})
-
     def _resolve_timestep(self, upscale_factor: int, one_step_t: float | None, creativity: int | None) -> float:
         if one_step_t is not None and creativity is not None:
             raise ValueError("one_step_t and creativity are mutually exclusive")
@@ -146,8 +126,8 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
     def _autocast(self, device: torch.device, dtype: torch.dtype) -> Any:
         if device.type == "cpu" and dtype == torch.bfloat16:
             return torch.autocast(device_type="cpu", dtype=dtype)
-        if device.type in ("cuda", "mps") and dtype in (torch.float16, torch.bfloat16):
-            return torch.autocast(device_type=device.type, dtype=dtype)
+        if device.type == "mps" and dtype in (torch.float16, torch.bfloat16):
+            return torch.autocast(device_type="mps", dtype=dtype)
         return nullcontext()
 
     def _encode(self, pixels: torch.Tensor, device: torch.device) -> torch.Tensor:
@@ -221,52 +201,6 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         corrected = lq - timestep * prediction
         return self._decode(corrected)
 
-    def _tile_predictions(
-        self,
-        chunks: Iterator[list[tuple[int, int]]],
-        prepare: Callable[[list[tuple[int, int]]], torch.Tensor],
-        timestep: float,
-        device: torch.device,
-        timestep_index: torch.Tensor | None,
-        secondary_pipeline: KandinskyImageSRPipeline | None,
-    ) -> Iterator[tuple[list[tuple[int, int]], torch.Tensor]]:
-        if secondary_pipeline is None:
-            for chunk in chunks:
-                yield chunk, self._infer_tiles(prepare(chunk), timestep, device, timestep_index)
-            return
-
-        secondary_device = secondary_pipeline._execution_device
-        secondary_index = timestep_index.to(secondary_device) if timestep_index is not None else None
-        inference_mode = torch.is_inference_mode_enabled()
-
-        def predict_secondary(chunk: list[tuple[int, int]]) -> torch.Tensor:
-            with torch.cuda.device(secondary_device), torch.inference_mode(inference_mode), torch.no_grad():
-                prediction = secondary_pipeline._infer_tiles(
-                    prepare(chunk), timestep, secondary_device, secondary_index
-                )
-                return prediction.to(device)
-
-        # Warm both devices with real tiles before overlapping their forwards.
-        # Concurrent first-use FX tracing can interfere with a compiled replica.
-        first = next(chunks, None)
-        if first is None:
-            return
-        yield first, self._infer_tiles(prepare(first), timestep, device, timestep_index)
-        second = next(chunks, None)
-        if second is None:
-            return
-        yield second, predict_secondary(second)
-
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            for chunk in chunks:
-                secondary_chunk = next(chunks, None)
-                secondary_result = (
-                    executor.submit(predict_secondary, secondary_chunk) if secondary_chunk is not None else None
-                )
-                yield chunk, self._infer_tiles(prepare(chunk), timestep, device, timestep_index)
-                if secondary_result is not None:
-                    yield secondary_chunk, secondary_result.result()
-
     @torch.no_grad()
     def __call__(
         self,
@@ -278,7 +212,6 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         tile_size: int | None = None,
         overlap: float | None = None,
         tile_batch_size: int = 1,
-        secondary_pipeline: KandinskyImageSRPipeline | None = None,
         output_type: str = "pil",
         return_dict: bool = True,
     ) -> KandinskyImageSROutput | tuple[Any]:
@@ -292,7 +225,6 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
             tile_size: Output tile side; defaults to 1024.
             overlap: LQ tile overlap fraction; defaults to 0.25.
             tile_batch_size: Tiles evaluated together.
-            secondary_pipeline: Replica with identical weights and settings on a second CUDA device.
             output_type: `"pil"`, `"np"`, or `"pt"`.
             return_dict: Return a `KandinskyImageSROutput`; otherwise a one-item tuple.
         """
@@ -301,8 +233,6 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
             raise ValueError(f"this model bundle supports upscale_factor {self.upscale_factors}, got {upscale_factor}")
         if tile_batch_size < 1:
             raise ValueError("tile_batch_size must be at least 1")
-        if secondary_pipeline is not None and tile_batch_size != 1:
-            raise ValueError("Tile parallelism requires tile_batch_size=1")
         if tile_batch_size != 1 and getattr(self.transformer.config, "baked_visual_modulation", False):
             raise ValueError("The baked modulation bundle requires tile_batch_size=1")
         tile_size = int(tile_size or self.config.tile_size)
@@ -324,10 +254,6 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         lefts = tile_positions(padded.shape[-1], lq_tile, stride)
         cells = [(row, col) for row in range(len(tops)) for col in range(len(lefts))]
         device = self._execution_device
-        if secondary_pipeline is not None:
-            secondary_device = secondary_pipeline._execution_device
-            if device.type != "cuda" or secondary_device.type != "cuda" or device == secondary_device:
-                raise ValueError("Tile parallelism requires pipelines on two distinct CUDA devices")
         timestep_index = None
         if isinstance(self.transformer, KandinskyImageSRBakedTransformer3DModel):
             model_t = torch.tensor([timestep * 1000.0], dtype=torch.float32, device="cpu")
@@ -336,7 +262,7 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         accumulator = torch.zeros(1, 3, output_h, output_w, device=device)
         weights = torch.zeros(1, 1, output_h, output_w, device=device)
 
-        def prepare_tiles(chunk: list[tuple[int, int]]) -> torch.Tensor:
+        for chunk in _chunks(cells, tile_batch_size):
             tiles = []
             for row, col in chunk:
                 top, left = tops[row], lefts[col]
@@ -344,11 +270,7 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
                 if upscale_factor != 1:
                     tile = F.interpolate(tile, size=(tile_size, tile_size), mode="bicubic", align_corners=False)
                 tiles.append(tile)
-            return torch.cat(tiles).clamp(0.0, 1.0)
-
-        for chunk, predictions in self._tile_predictions(
-            _chunks(cells, tile_batch_size), prepare_tiles, timestep, device, timestep_index, secondary_pipeline
-        ):
+            predictions = self._infer_tiles(torch.cat(tiles).clamp(0.0, 1.0), timestep, device, timestep_index)
             for index, (row, col) in enumerate(chunk):
                 window = boundary_aware_window(
                     tile_size,
