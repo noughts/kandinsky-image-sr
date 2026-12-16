@@ -139,16 +139,17 @@ class KandinskyImageSRBakedTransformer3DModel(ModelMixin, ConfigMixin):
 
     @torch.no_grad()
     def bake_visual_modulation(self) -> None:
-        """Precompute the BF16 block modulation for every supported timestep on CUDA."""
+        """Precompute the BF16 block modulation for every supported timestep on CPU or MPS."""
         if self.config.baked_visual_modulation:
             return
+        device_type = self.time_embed_table.device.type
         visual_dtype = next(self.visual_embeddings.parameters()).dtype
-        if self.time_embed_table.device.type != "cuda" or visual_dtype != torch.bfloat16:
-            raise ValueError("Load the ImageSR transformer in BF16 on CUDA before baking modulation")
+        if device_type not in ("cpu", "mps") or visual_dtype != torch.bfloat16:
+            raise ValueError("Load the ImageSR transformer in BF16 on CPU or MPS before baking modulation")
         tables = []
         for block in self.visual_transformer_blocks:
             # Evaluate one timestep at a time to match the normal one-tile path.
-            with torch.autocast("cuda", dtype=torch.bfloat16):
+            with torch.autocast(device_type, dtype=torch.bfloat16):
                 rows = [block.visual_modulation(embedding) for embedding in self.time_embed_table.split(1)]
             attention, _, feed_forward = torch.cat(rows).chunk(3, dim=-1)
             tables.append(torch.cat((attention, feed_forward), dim=-1))
@@ -188,12 +189,12 @@ class KandinskyImageSRBakedTransformer3DModel(ModelMixin, ConfigMixin):
         if self.config.baked_visual_modulation:
             device_type = hidden_states.device.type
             if (
-                device_type not in ("cpu", "cuda", "mps")
+                device_type not in ("cpu", "mps")
                 or hidden_states.dtype != torch.bfloat16
                 or not torch.is_autocast_enabled(device_type)
                 or torch.get_autocast_dtype(device_type) != torch.bfloat16
             ):
-                raise ValueError("The baked modulation bundle requires BF16 autocast on CPU, CUDA, or MPS")
+                raise ValueError("The baked modulation bundle requires BF16 autocast on CPU or MPS")
             if hidden_states.shape[0] != 1:
                 raise ValueError("The baked modulation bundle requires one tile per transformer call")
         # The tiled pipeline resolves its scalar timestep on the host once.

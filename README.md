@@ -25,9 +25,10 @@
 
 </div>
 
-# Kandinsky ImageSR 2.0
+# Kandinsky ImageSR 2.0 (macOS)
 
-Diffusers-native inference pipeline for the Kandinsky Image Super-Resolution 2.0 model.
+Diffusers-native inference pipeline for the Kandinsky Image Super-Resolution 2.0 model,
+tailored for macOS (Apple Silicon MPS / CPU).
 A single transformer serves native-resolution enhancement (`x1`) and `x2`/`x4`
 upscaling. The BF16 release includes precomputed zero-text conditioning and
 visual modulation for 26 timesteps.
@@ -35,59 +36,24 @@ visual modulation for 26 timesteps.
 [BF16 release revision](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/tree/44f95143faaac940723baba66e82ad01e8f0cba7) ·
 [GGUF Q8_0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-GGUF) ·
 [INT8 ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-INT8-ConvRot) ·
-[W4A8 ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-W4A8-ConvRot) ·
-[Live demo](https://huggingface.co/spaces/kandinskylab/Kandinsky-ImageSR-2.0-Demo) ·
-[Comfy Registry](https://registry.comfy.org/nodes/kandinsky-imagesr) ·
-[Benchmarks and compilation](docs/optimizations.md#native-resolution-release)
-
-For video upscaling, see **Kandinsky 6.0 Video Super-Resolution**.
-[Demo](https://huggingface.co/spaces/kandinskylab/Kandinsky-6.0-VSR-Demo) · [Model](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers) · [GitHub](https://github.com/kandinskylab/kandinsky-video-sr)
-
-## ComfyUI
-
-Search for **Kandinsky ImageSR 2.0** in ComfyUI Manager or run
-`comfy node registry-install kandinsky-imagesr`. Restart ComfyUI, then open the
-[example workflow](comfyui/example_workflows/Kandinsky%20ImageSR%202.0.json).
-See the [ComfyUI setup guide](comfyui/README.md) for BF16, GGUF, INT8 ConvRot, and W4A8 ConvRot.
+[W4A8 ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-W4A8-ConvRot)
 
 ## Install
 
 The pipeline uses the Kandinsky 5 transformer included in Diffusers 0.41 or newer.
 
-**Install with pip.** Install the PyTorch build for your CUDA version, then install ImageSR.
-
 ```bash
-# Replace cu128 with the PyTorch wheel index for your CUDA version.
-pip install torch --index-url https://download.pytorch.org/whl/cu128
-pip install git+https://github.com/kandinskylab/kandinsky-image-sr.git
+uv venv
+uv pip install -e . --group dev
+# Optional quantization extras:
+# uv pip install -e ".[gguf,convrot]"
 ```
 
-**Install from a clone.** [`just`](https://github.com/casey/just) uses
-[`uv`](https://docs.astral.sh/uv/) to install ImageSR and its development tools.
-uv detects the NVIDIA driver and selects the matching PyTorch wheel index.
+Or with [`just`](https://github.com/casey/just):
 
 ```bash
-git clone https://github.com/kandinskylab/kandinsky-image-sr.git
-cd kandinsky-image-sr
 just setup        # create .venv
 just setup-conda  # or install into the active conda environment
-# force a specific build: just torch_backend=cu130 setup
-```
-
-### FlashAttention-2 (optional)
-
-Attention runs on PyTorch SDPA by default. To use FlashAttention-2 instead, install the
-`flash` extra (Linux with CUDA; flash-attn is built from source and needs `nvcc`):
-
-```bash
-pip install "kandinsky-image-sr[flash] @ git+https://github.com/kandinskylab/kandinsky-image-sr.git"
-# in a checkout: just setup flash  (or just setup-conda flash)
-```
-
-and switch the transformer to it after loading the pipeline:
-
-```python
-pipe.transformer.set_attention_backend("flash")
 ```
 
 ## Inference
@@ -103,9 +69,7 @@ pipe = KandinskyImageSRPipeline.from_pretrained(
     "kandinskylab/Kandinsky-ImageSR-2.0",
     revision="44f95143faaac940723baba66e82ad01e8f0cba7",
     dtype=torch.bfloat16,
-).to("cuda")
-# Optional: FlashAttention-2 instead of PyTorch SDPA (needs the `flash` extra, see Install).
-# pipe.transformer.set_attention_backend("flash")
+).to("mps")
 
 result = pipe(
     "input.png",
@@ -116,17 +80,15 @@ result = pipe(
 save_png(result.images[0], Path("output.png"))
 ```
 
-For the command-line example, download the
-[BF16 release snapshot](comfyui/README.md#models) and use its local directory.
-The CLI uses PyTorch SDPA by default. Use `--attention flash` for FlashAttention-2
-or `--attention flash3` on a supported Hopper GPU with the `flash3` extra installed.
+### Command line
 
 ```bash
-python scripts/run_inference.py --model ./imagesr-bf16 --input input.png --output output.png \
+python scripts/run_inference.py --input input.png --output output.png \
   --upscale-factor 1 --creativity 4
 ```
 
-For CPU inference with the BF16 bundle, add `--device cpu` and use the default PyTorch SDPA.
+For CPU inference with the BF16 bundle, add `--device cpu`.
+Pass `--transformer-weights` to load a local GGUF or INT8/W4A8 ConvRot file.
 
 See [`notebooks/inference_example.ipynb`](notebooks/inference_example.ipynb) for the notebook.
 
@@ -149,24 +111,7 @@ Choose lower levels for fine text and details you want to preserve.
 The model processes 1024-pixel output tiles and blends overlaps with boundary-aware Hanning
 windows. Small inputs are replicate-padded and cropped back to the exact requested size.
 
-### H100 inference time
-
-Median of three warmed runs on H100 80 GB with a 1024 × 1024 input,
-25% overlap, and one tile per call. The x1 measurements used `t = 0.025`.
-The x2 and x4 measurements used Creativity 4. The compiled columns use compiled DiT blocks,
-a compiled VAE decoder, and FlashAttention-3. Timing excludes PNG export.
-
-| Scale | Output | BF16 with baked modulation | BF16 compiled | GGUF Q8_0 compiled |
-|---|---:|---:|---:|---:|
-| ×1 | 1024 × 1024 | 0.327 s | 0.172 s | 0.178 s |
-| ×2 | 2048 × 2048 | 2.86 s | 1.46 s | 1.52 s |
-| ×4 | 4096 × 4096 | 7.96 s | 4.04 s | 4.25 s |
-
-For 2048 × 2048 → 8192 × 8192 at ×4, a paired BF16 compiled run took
-19.56 s on one H100 and 11.88 s on two H100s using 25% overlap.
-See the [full benchmark and compilation settings](docs/optimizations.md#native-resolution-release).
-Use [`scripts/test.py`](scripts/test.py) to measure inference latency with PyTorch SDPA
-or FlashAttention-2.
+Use [`scripts/test.py`](scripts/test.py) to measure inference latency.
 
 ## License
 
