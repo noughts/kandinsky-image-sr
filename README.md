@@ -139,7 +139,7 @@ listed in their transformer config.
 
 Choose lower levels for fine text and details you want to preserve.
 
-The model processes 1024-pixel output tiles and blends overlaps with boundary-aware Hanning
+The model processes 1024-pixel output tiles (default `--overlap 0.08`) and blends overlaps with boundary-aware Hanning
 windows. Small inputs are replicate-padded and cropped back to the exact requested size.
 
 Use [`scripts/test.py`](scripts/test.py) to measure inference latency.

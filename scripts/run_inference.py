@@ -20,6 +20,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from kandinsky_image_sr import KandinskyImageSRPipeline
+from kandinsky_image_sr.pipeline import DEFAULT_OVERLAP
 from kandinsky_image_sr.png import save_png
 from kandinsky_image_sr.quantization import load_quantized_pipeline
 
@@ -40,7 +41,7 @@ class InferenceConfig(BaseModel):
     backend: Literal["auto", "mlx", "torch"] = "auto"
     precision: Literal["q4", "q8", "bf16"] = "q4"
     cache_dir: Path | None = None
-    overlap: float | None = None
+    overlap: float = DEFAULT_OVERLAP
     seed: int = 0
 
 
@@ -138,7 +139,13 @@ def run(config: InferenceConfig) -> None:
     default=None,
     help="Directory for cached MLX/CoreML weights.",
 )
-@click.option("--overlap", type=click.FloatRange(0, 1, max_open=True), help="Overlap fraction. Defaults to the model.")
+@click.option(
+    "--overlap",
+    type=click.FloatRange(0, 1, max_open=True),
+    default=DEFAULT_OVERLAP,
+    show_default=True,
+    help="Tile overlap fraction.",
+)
 @click.option("--seed", type=int, default=0, show_default=True)
 def main(**options: object) -> None:
     """Super-resolve one image with Kandinsky ImageSR 2.0."""
