@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -577,6 +578,7 @@ class KandinskyImageSRMLXPipeline:
         overlap: float = DEFAULT_OVERLAP,
         output_type: str = "pil",
         return_dict: bool = True,
+        on_progress: Callable[[int, int], None] | None = None,
     ) -> KandinskyImageSROutput | tuple[Any]:
         """Super-resolve one image using the MLX + CoreML ANE backend."""
         upscale_factor = int(upscale_factor)
@@ -606,6 +608,10 @@ class KandinskyImageSRMLXPipeline:
         accumulator = np.zeros((3, out_h, out_w), dtype=np.float32)
         weights = np.zeros((1, out_h, out_w), dtype=np.float32)
         cpu = torch.device("cpu")
+        total_tiles = len(tops) * len(lefts)
+        completed_tiles = 0
+        if on_progress is not None:
+            on_progress(0, total_tiles)
 
         for row, top in enumerate(tops):
             for col, left in enumerate(lefts):
@@ -629,6 +635,9 @@ class KandinskyImageSRMLXPipeline:
                 top_hr, left_hr = top * upscale_factor, left * upscale_factor
                 accumulator[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size] += decoded * window
                 weights[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size] += window
+                completed_tiles += 1
+                if on_progress is not None:
+                    on_progress(completed_tiles, total_tiles)
 
         merged = (accumulator / np.maximum(weights, 1e-6))[:, : orig_h * upscale_factor, : orig_w * upscale_factor]
         tensor = torch.from_numpy(np.clip(merged, 0.0, 1.0)).unsqueeze(0)

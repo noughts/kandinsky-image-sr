@@ -83,8 +83,15 @@ def test_prepare_dit_cache_and_infer_roundtrip(tmp_path: Path) -> None:
             return np.full((1, 3, 32, 32), 0.5, dtype=np.float32)
 
     pipe = KandinskyImageSRMLXPipeline(cache_dir, _DummyVAE(), model_index)  # type: ignore[arg-type]
-    result = pipe(np.zeros((8, 8, 3), dtype=np.float32), upscale_factor=4, output_type="np")
+    progress_events: list[tuple[int, int]] = []
+    result = pipe(
+        np.zeros((12, 8, 3), dtype=np.float32),
+        upscale_factor=4,
+        output_type="np",
+        on_progress=lambda done, total: progress_events.append((done, total)),
+    )
     assert isinstance(result, KandinskyImageSROutput)
     assert isinstance(result.images, np.ndarray)
-    assert result.images.shape == (1, 32, 32, 3)
+    assert result.images.shape == (1, 48, 32, 3)
     assert np.isfinite(result.images).all()
+    assert progress_events == [(0, 2), (1, 2), (2, 2)]
