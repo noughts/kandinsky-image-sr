@@ -94,12 +94,15 @@ def resolve_output_path(
     output_path: Path | None,
     upscale_factor: int,
     input_format: str | None = None,
+    *,
+    fast: bool = False,
 ) -> Path:
-    """Return `output_path` when given, or derive `<stem>_x<factor><ext>` alongside `input_path`."""
+    """Return `output_path` when given, or derive `<stem>_x<factor>[_fast]<ext>` alongside `input_path`."""
     if output_path is not None:
         return output_path
     suffix = input_path.suffix if _is_writable_extension(input_path.suffix) else _extension_for_format(input_format)
-    return input_path.with_name(f"{input_path.stem}_x{upscale_factor}{suffix}")
+    fast_suffix = "_fast" if fast else ""
+    return input_path.with_name(f"{input_path.stem}_x{upscale_factor}{fast_suffix}{suffix}")
 
 
 def seed_everything(seed: int) -> None:
@@ -153,6 +156,7 @@ def run(config: InferenceConfig) -> Path:
         config.output_path,
         config.upscale_factor,
         input_format=detect_image_format(config.input_path) if config.output_path is None else None,
+        fast=config.fast,
     )
     seed_everything(config.seed)
     pipe = load_pipeline(config)
@@ -184,7 +188,7 @@ def run(config: InferenceConfig) -> Path:
     "output_path",
     type=click.Path(dir_okay=False, path_type=Path),
     default=None,
-    help="Output image path. Defaults to `<input_stem>_x<upscale_factor><ext>` alongside the input.",
+    help="Output image path. Defaults to `<input_stem>_x<upscale_factor>[_fast]<ext>` alongside the input.",
 )
 @click.option("--model", default=DEFAULT_MODEL, show_default=True, help="HF repo id or local bundle path.")
 @click.option("--upscale-factor", type=click.Choice(["1", "2", "4"]), default="4", show_default=True)
