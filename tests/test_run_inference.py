@@ -143,6 +143,14 @@ def test_cli_fast_flag_passes_config_and_rejects_torch_backend(
     assert result.exit_code == 0, result.output
     assert len(patch_pipeline) == 1
     assert patch_pipeline[0].fast is True
+    assert (tmp_path / "sample_x2_fast.png").exists()
+    assert not (tmp_path / "sample_x2.png").exists()
+    assert run_inference.resolve_output_path(Path("photos/cat.jpg"), None, 4, fast=True) == Path(
+        "photos/cat_x4_fast.jpg"
+    )
+    assert run_inference.resolve_output_path(Path("photos/cat.jpg"), Path("out/custom.png"), 4, fast=True) == Path(
+        "out/custom.png"
+    )
 
     with pytest.raises(ValueError, match="--fast is only supported with the MLX backend"):
         run_inference._should_use_mlx(run_inference.InferenceConfig(input_path=input_path, backend="torch", fast=True))
