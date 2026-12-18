@@ -19,7 +19,7 @@ import math
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -455,8 +455,20 @@ def _prepare_coreml_vae(model_dir: Path, vae_cache_dir: Path, tile_size: int) ->
     return enc_path, dec_path
 
 
+class VAEEngine(Protocol):
+    """Minimal interface shared by CoreML ANE FLUX VAE and MLX TAEF1 VAE."""
+
+    uses_ane: bool
+
+    def encode(self, tile_nchw_f32: np.ndarray) -> np.ndarray: ...
+
+    def decode(self, latent_nhwc_f32: np.ndarray) -> np.ndarray: ...
+
+
 class CoreMLVAEEngine:
     """Runs FLUX VAE encode/decode on Apple Neural Engine (0 GPU memory)."""
+
+    uses_ane = True
 
     def __init__(self, enc_path: Path, dec_path: Path) -> None:
         import coremltools as ct
@@ -502,7 +514,7 @@ class KandinskyImageSRMLXPipeline:
     def __init__(
         self,
         dit_cache_dir: Path,
-        vae_engine: CoreMLVAEEngine,
+        vae_engine: VAEEngine,
         model_index: dict[str, Any],
     ) -> None:
         self.dit_cache_dir = dit_cache_dir
@@ -559,8 +571,9 @@ class KandinskyImageSRMLXPipeline:
         precision: str = "auto",
         group_size: int = 64,
         cache_root: Path | None = None,
+        fast: bool = False,
     ) -> KandinskyImageSRMLXPipeline:
-        """Load (and build on first run) the MLX + CoreML ANE pipeline from a Diffusers bundle."""
+        """Load (and build on first run) the MLX + CoreML ANE (or TAEF1 fast) pipeline from a Diffusers bundle."""
         model_dir = _resolve_model_dir(model)
         model_index = json.loads((model_dir / "model_index.json").read_text())
         root = cache_root or DEFAULT_CACHE_ROOT
@@ -571,10 +584,16 @@ class KandinskyImageSRMLXPipeline:
             precision=resolved_precision,
             group_size=group_size,
         )
-        tile_size = int(model_index.get("tile_size", 1024))
-        vae_digest = hashlib.sha256(str((model_dir / "vae").resolve()).encode()).hexdigest()[:12]
-        enc_path, dec_path = _prepare_coreml_vae(model_dir, root / f"vae_{vae_digest}", tile_size)
-        return cls(dit_cache, CoreMLVAEEngine(enc_path, dec_path), model_index)
+        if fast:
+            from kandinsky_image_sr.taef1_mlx import TAEF1MLXVAEEngine
+
+            vae_engine: VAEEngine = TAEF1MLXVAEEngine.from_pretrained()
+        else:
+            tile_size = int(model_index.get("tile_size", 1024))
+            vae_digest = hashlib.sha256(str((model_dir / "vae").resolve()).encode()).hexdigest()[:12]
+            enc_path, dec_path = _prepare_coreml_vae(model_dir, root / f"vae_{vae_digest}", tile_size)
+            vae_engine = CoreMLVAEEngine(enc_path, dec_path)
+        return cls(dit_cache, vae_engine, model_index)
 
     def _linear(self, inp: mx.array, blk: dict[str, mx.array], name: str, has_bias: bool) -> mx.array:
         if self.bits > 0:
@@ -791,20 +810,23 @@ class KandinskyImageSRMLXPipeline:
             accumulator[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size] += decoded * window
             weights[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size] += window
 
-        def _drain_decode(fut: Future[None] | None) -> None:
+        def _advance_progress() -> None:
             nonlocal completed_tiles
+            completed_tiles += 1
+            if on_progress is not None:
+                on_progress(completed_tiles, total_tiles)
+
+        def _drain_decode(fut: Future[None] | None) -> None:
             if fut is not None:
                 fut.result()
-                completed_tiles += 1
-                if on_progress is not None:
-                    on_progress(completed_tiles, total_tiles)
+                _advance_progress()
 
-        if total_tiles == 1:
-            lq = _prep_and_encode(tile_specs[0])
-            corrected = self._infer_dit(lq, timestep)
-            _decode_and_blend(tile_specs[0], corrected)
-            if on_progress is not None:
-                on_progress(1, 1)
+        if total_tiles == 1 or not self.vae.uses_ane:
+            for spec in tile_specs:
+                lq = _prep_and_encode(spec)
+                corrected = self._infer_dit(lq, timestep)
+                _decode_and_blend(spec, corrected)
+                _advance_progress()
         else:
             # Overlap ANE (CoreML VAE decode[i-1] + encode[i+1]) with GPU (MLX DiT[i]).
             with ThreadPoolExecutor(max_workers=1) as ane_pool:

@@ -56,11 +56,21 @@ def test_resolve_output_path(
 
 
 @pytest.fixture()
-def patch_pipeline(run_inference: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_pipe(_path: str, *, upscale_factor: int, **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(images=[Image.new("RGB", (8 * upscale_factor, 8 * upscale_factor), color=(90, 80, 70))])
+def patch_pipeline(run_inference: ModuleType, monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    captured: list[object] = []
 
-    monkeypatch.setattr(run_inference, "load_pipeline", lambda _config: fake_pipe)
+    def fake_load(config: object) -> object:
+        captured.append(config)
+
+        def fake_pipe(_path: str, *, upscale_factor: int, **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(
+                images=[Image.new("RGB", (8 * upscale_factor, 8 * upscale_factor), color=(90, 80, 70))]
+            )
+
+        return fake_pipe
+
+    monkeypatch.setattr(run_inference, "load_pipeline", fake_load)
+    return captured
 
 
 @pytest.mark.parametrize(
@@ -116,3 +126,23 @@ def test_cli_explicit_output_overrides_default(
     with Image.open(output_path) as saved:
         assert saved.format == "PNG"
         assert saved.size == (16, 16)
+
+
+def test_cli_fast_flag_passes_config_and_rejects_torch_backend(
+    run_inference: ModuleType,
+    patch_pipeline: list[object],
+    tmp_path: Path,
+) -> None:
+    input_path = tmp_path / "sample.png"
+    Image.new("RGB", (8, 8)).save(input_path)
+
+    result = CliRunner().invoke(
+        run_inference.main,
+        ["--input", str(input_path), "--fast", "--upscale-factor", "2"],
+    )
+    assert result.exit_code == 0, result.output
+    assert len(patch_pipeline) == 1
+    assert patch_pipeline[0].fast is True
+
+    with pytest.raises(ValueError, match="--fast is only supported with the MLX backend"):
+        run_inference._should_use_mlx(run_inference.InferenceConfig(input_path=input_path, backend="torch", fast=True))
