@@ -95,3 +95,71 @@ def test_prepare_dit_cache_and_infer_roundtrip(tmp_path: Path) -> None:
     assert result.images.shape == (1, 48, 32, 3)
     assert np.isfinite(result.images).all()
     assert progress_events == [(0, 2), (1, 2), (2, 2)]
+
+    # Verify W8A8 cache preparation and inference roundtrip as well
+    cache_w8a8 = prepare_dit_cache(bundle_dir, tmp_path / "cache_w8a8", precision="w8a8")
+    assert (cache_w8a8 / "meta.json").is_file()
+    pipe_w8a8 = KandinskyImageSRMLXPipeline(cache_w8a8, _DummyVAE(), model_index)  # type: ignore[arg-type]
+    res_w8a8 = pipe_w8a8(np.zeros((12, 8, 3), dtype=np.float32), upscale_factor=4, output_type="np")
+    assert isinstance(res_w8a8, KandinskyImageSROutput)
+    assert res_w8a8.images.shape == (1, 48, 32, 3)
+    assert np.isfinite(res_w8a8.images).all()
+
+
+def test_metal4_nax_kernels_numerical_accuracy() -> None:
+    import mlx.core as mx
+
+    from kandinsky_image_sr.metal4_nax import (
+        attn_transpose_quant_int8,
+        ln_mod_quant_int8,
+        nax_w8a8_linear,
+        nax_w8a8_linear_residual,
+        qkv_rope_fp16,
+        quantize_weight_int8,
+        supports_metal4_nax,
+    )
+    from kandinsky_image_sr.mlx_engine import _gelu_fast, _pre_ln_bf16, _qk_rope_bf16
+
+    if not supports_metal4_nax():
+        pytest.skip("Metal 4 NAX not supported on this hardware")
+
+    m, k, n = 128, 256, 256
+    x = mx.random.normal((m, k)).astype(mx.bfloat16)
+    w = mx.random.normal((n, k)).astype(mx.bfloat16)
+    bias = mx.random.normal((n,)).astype(mx.bfloat16)
+    extra = mx.random.normal((n,)).astype(mx.bfloat16)
+    gate = mx.random.normal((n,)).astype(mx.bfloat16)
+    scale = mx.random.normal((k,)).astype(mx.bfloat16)
+    shift = mx.random.normal((k,)).astype(mx.bfloat16)
+    wq, sw = quantize_weight_int8(w)
+    mx.eval(x, w, bias, extra, gate, scale, shift, wq, sw)
+
+    xq, sx = ln_mod_quant_int8(x, scale, shift)
+    ref_ln = _pre_ln_bf16(x, scale, shift).astype(mx.float32)
+    assert (mx.linalg.norm(xq.astype(mx.float32) * sx[:, None] - ref_ln) / mx.linalg.norm(ref_ln)).item() < 0.03
+
+    out = nax_w8a8_linear(xq, sx, wq, sw, bias, gelu=True)
+    ref_out = _gelu_fast(ref_ln.astype(mx.bfloat16) @ w.T + bias).astype(mx.float32)
+    assert (mx.linalg.norm(out.astype(mx.float32) - ref_out) / mx.linalg.norm(ref_out)).item() < 0.03
+
+    res = nax_w8a8_linear_residual(xq, sx, wq, sw, x, gate, bias, extra)
+    ref_res = (x + gate * (ref_ln.astype(mx.bfloat16) @ w.T + bias) + extra).astype(mx.float32)
+    assert (mx.linalg.norm(res.astype(mx.float32) - ref_res) / mx.linalg.norm(ref_res)).item() < 0.03
+
+    attn = mx.random.normal((4, m, 64)).astype(mx.float16)
+    aq, sa = attn_transpose_quant_int8(attn)
+    ref_a = attn.transpose(1, 0, 2).reshape(m, 256).astype(mx.float32)
+    assert (mx.linalg.norm(aq.astype(mx.float32) * sa[:, None] - ref_a) / mx.linalg.norm(ref_a)).item() < 0.02
+
+    qkv = mx.random.normal((64, 3 * 256)).astype(mx.bfloat16)
+    qn = mx.random.normal((64,)).astype(mx.bfloat16)
+    kn = mx.random.normal((64,)).astype(mx.bfloat16)
+    cos, sin = build_rope_3d(8, 8, (16, 24, 24))
+    q, k_arr, _ = qkv_rope_fp16(qkv, qn, kn, mx.contiguous(cos.reshape(64, 32)), mx.contiguous(sin.reshape(64, 32)))
+    rq, rk, _ = _qk_rope_bf16(qkv[None], qn, kn, cos, sin)
+    assert (
+        mx.linalg.norm(q.astype(mx.float32) - rq[0].astype(mx.float32)) / mx.linalg.norm(rq[0].astype(mx.float32))
+    ).item() < 0.01
+    assert (
+        mx.linalg.norm(k_arr.astype(mx.float32) - rk[0].astype(mx.float32)) / mx.linalg.norm(rk[0].astype(mx.float32))
+    ).item() < 0.01

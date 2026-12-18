@@ -1,10 +1,14 @@
-"""Low-memory, accelerated Apple Silicon backend using MLX (GPU) + CoreML (Apple Neural Engine).
+"""Accelerated Apple Silicon backend using MLX (Metal 4 NAX GPU) + CoreML (Apple Neural Engine).
 
 Key optimizations over the PyTorch MPS BF16 pipeline:
 1. Pre-bakes FP32 visual_modulation (~2.36 GB) into compact per-timestep tables (~29 MB).
-2. Fuses Q/K/V projections and quantizes DiT linear weights to 4-bit (or keeps BF16) in per-block
-   safetensors shards, streaming blocks with async prefetch so GPU peak stays ~0.7 GB.
-3. Offloads FLUX AutoencoderKL encode/decode to Apple Neural Engine via CoreML FP16 (0 GPU memory).
+2. On Apple M5+ (Metal 4 Neural Accelerators), runs W8A8 INT8xINT8 DiT blocks via custom
+   `mpp::tensor_ops::matmul2d` Metal 4 kernels with fused LayerNorm+AdaLN+quantization,
+   fused QK-RMSNorm+3D-RoPE+FP16 SDPA, and fused GELU / gated-residual epilogues.
+3. Keeps DiT blocks resident in unified memory when RAM headroom permits (falling back to
+   async block streaming on lower-memory Macs).
+4. Offloads FLUX AutoencoderKL encode/decode to Apple Neural Engine via CoreML FP16 and
+   pipelines ANE encode/decode concurrently with GPU DiT across tiles.
 """
 
 from __future__ import annotations
@@ -13,7 +17,7 @@ import hashlib
 import json
 import math
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +32,16 @@ from PIL import Image
 from safetensors import safe_open
 
 from kandinsky_image_sr.image_processor import image_to_tensor, tensor_to_pil
+from kandinsky_image_sr.metal4_nax import (
+    attn_transpose_quant_int8,
+    ln_mod_quant_int8,
+    nax_w8a8_linear,
+    nax_w8a8_linear_residual,
+    qkv_rope_fp16,
+    quant_row_int8,
+    quantize_weight_int8,
+    supports_metal4_nax,
+)
 from kandinsky_image_sr.pipeline import DEFAULT_OVERLAP, DEFAULT_TIMESTEPS, KandinskyImageSROutput, resolve_timestep
 from kandinsky_image_sr.tiling import boundary_aware_window, pad_to_min_tile, tile_positions
 
@@ -79,6 +93,22 @@ def build_rope_3d(
     w_grid = mx.broadcast_to(args_w[None, None, None, :, :], (1, 1, height, width, axes_dims[2] // 2))
     args = mx.concatenate([t_grid, h_grid, w_grid], axis=-1).reshape(1, height * width, 1, -1)
     return mx.cos(args).astype(mx.bfloat16), mx.sin(args).astype(mx.bfloat16)
+
+
+def _max_working_set_bytes() -> int:
+    try:
+        return int(mx.device_info().get("max_recommended_working_set_size", 0))
+    except Exception:
+        return 0
+
+
+def resolve_precision(precision: str) -> str:
+    """Resolve 'auto' to 'w8a8' on Metal 4 NAX GPUs with >= 10 GB working set, else 'q4'."""
+    if precision != "auto":
+        return precision
+    if _max_working_set_bytes() >= 10 * 1024**3 and supports_metal4_nax():
+        return "w8a8"
+    return "q4"
 
 
 @mx.compile
@@ -151,6 +181,8 @@ def _resolve_model_dir(model: str | Path) -> Path:
 
 def _cache_key(model_dir: Path, precision: str, group_size: int) -> str:
     digest = hashlib.sha256(str(model_dir.resolve()).encode()).hexdigest()[:12]
+    if precision == "w8a8":
+        return f"v{CACHE_FORMAT_VERSION}_{digest}_w8a8"
     return f"v{CACHE_FORMAT_VERSION}_{digest}_{precision}_gs{group_size}"
 
 
@@ -159,6 +191,7 @@ def _save_dit_block(
     te_silu: mx.array,
     *,
     has_baked_mod: bool,
+    precision: str,
     bits: int,
     group_size: int,
     out_path: Path,
@@ -203,7 +236,11 @@ def _save_dit_block(
         ("ff2", block_tensors["feed_forward.out_layer.weight"].astype(mx.bfloat16)),
     )
     for name, weight in weights:
-        if bits > 0:
+        if precision == "w8a8":
+            wq, sc = quantize_weight_int8(weight)
+            save_dict[f"{name}_wq"] = wq
+            save_dict[f"{name}_sc"] = sc
+        elif bits > 0:
             wq, sc, bi = mx.quantize(weight, group_size=group_size, bits=bits)
             save_dict[f"{name}_wq"] = wq
             save_dict[f"{name}_sc"] = sc
@@ -226,9 +263,11 @@ def prepare_dit_cache(
     if meta_path.exists():
         return cache_dir
 
-    bits = {"q4": 4, "q8": 8, "bf16": 0}.get(precision)
+    precision = resolve_precision(precision)
+    bits_map = {"q4": 4, "q8": 8, "bf16": 0, "w8a8": 8}
+    bits = bits_map.get(precision)
     if bits is None:
-        raise ValueError(f"Unsupported precision {precision!r}; expected 'q4', 'q8', or 'bf16'")
+        raise ValueError(f"Unsupported precision {precision!r}; expected 'auto', 'w8a8', 'q4', 'q8', or 'bf16'")
 
     logger.info("Building MLX DiT cache ({}, gs={}) at {}", precision, group_size, cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -278,6 +317,7 @@ def prepare_dit_cache(
                 block_raw.pop(b_idx),
                 te_silu,
                 has_baked_mod=has_baked_mod,
+                precision=precision,
                 bits=bits,
                 group_size=group_size,
                 out_path=cache_dir / f"block_{b_idx:02d}.safetensors",
@@ -303,6 +343,7 @@ def prepare_dit_cache(
         json.dumps(
             {
                 "version": CACHE_FORMAT_VERSION,
+                "precision": precision,
                 "bits": bits,
                 "group_size": group_size,
                 "baked_timesteps": [float(v) for v in cfg["baked_timesteps"]],
@@ -356,14 +397,15 @@ def _prepare_coreml_vae(model_dir: Path, vae_cache_dir: Path, tile_size: int) ->
 
     from diffusers import AutoencoderKL
 
-    class _SimpleCoreMLAttnProcessor:
+    class _FusedCoreMLAttnProcessor:
         def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None, temb=None):
             residual = hidden_states
             b, c, h, w = hidden_states.shape
             x = attn.group_norm(hidden_states).reshape(b, c, h * w).transpose(1, 2)
-            q, k, v = attn.to_q(x), attn.to_k(x), attn.to_v(x)
-            scores = torch.matmul(q, k.transpose(-2, -1)) * (c**-0.5)
-            out = torch.matmul(torch.softmax(scores, dim=-1), v)
+            q = attn.to_q(x).unsqueeze(1)
+            k = attn.to_k(x).unsqueeze(1)
+            v = attn.to_v(x).unsqueeze(1)
+            out = F.scaled_dot_product_attention(q, k, v).squeeze(1)
             return residual + attn.to_out[0](out).transpose(1, 2).reshape(b, c, h, w)
 
     class _EncWrapper(torch.nn.Module):
@@ -387,7 +429,7 @@ def _prepare_coreml_vae(model_dir: Path, vae_cache_dir: Path, tile_size: int) ->
     logger.info("Converting FLUX VAE ({}x{}) to CoreML Apple Neural Engine packages...", tile_size, tile_size)
     vae_cache_dir.mkdir(parents=True, exist_ok=True)
     vae = AutoencoderKL.from_pretrained(model_dir / "vae", torch_dtype=torch.float32).eval()
-    vae.set_attn_processor(_SimpleCoreMLAttnProcessor())
+    vae.set_attn_processor(_FusedCoreMLAttnProcessor())
 
     latent_size = tile_size // 8
     with torch.no_grad():
@@ -419,8 +461,12 @@ class CoreMLVAEEngine:
     def __init__(self, enc_path: Path, dec_path: Path) -> None:
         import coremltools as ct
 
-        self._enc = ct.models.MLModel(str(enc_path), compute_units=ct.ComputeUnit.CPU_AND_NE)
-        self._dec = ct.models.MLModel(str(dec_path), compute_units=ct.ComputeUnit.CPU_AND_NE)
+        # Load encoder and decoder concurrently to halve startup latency.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            enc_fut = pool.submit(ct.models.MLModel, str(enc_path), compute_units=ct.ComputeUnit.CPU_AND_NE)
+            dec_fut = pool.submit(ct.models.MLModel, str(dec_path), compute_units=ct.ComputeUnit.CPU_AND_NE)
+            self._enc = enc_fut.result()
+            self._dec = dec_fut.result()
 
     def encode(self, tile_nchw_f32: np.ndarray) -> np.ndarray:
         """Encode (1, 3, H, W) float32 [0, 1] -> latent (1, H//8, W//8, 16) float32."""
@@ -435,12 +481,23 @@ class CoreMLVAEEngine:
 
 
 # ---------------------------------------------------------------------------
-# Streaming MLX DiT + Pipeline
+# Accelerated MLX DiT (Metal 4 NAX W8A8 / Q4 / Q8 / BF16) + Pipelined ANE VAE
 # ---------------------------------------------------------------------------
 
 
+def _should_keep_blocks_resident(dit_cache_dir: Path, num_blocks: int) -> bool:
+    """Return True if all DiT blocks fit comfortably in unified memory alongside activations."""
+    total_bytes = sum(
+        (dit_cache_dir / f"block_{i:02d}.safetensors").stat().st_size
+        for i in range(num_blocks)
+        if (dit_cache_dir / f"block_{i:02d}.safetensors").is_file()
+    )
+    max_ws = _max_working_set_bytes()
+    return max_ws > 0 and total_bytes + 3 * 1024**3 <= max_ws
+
+
 class KandinskyImageSRMLXPipeline:
-    """Low-memory Apple Silicon pipeline combining MLX block-streaming DiT and CoreML ANE VAE."""
+    """Accelerated Apple Silicon pipeline combining Metal 4 NAX MLX DiT and pipelined CoreML ANE VAE."""
 
     def __init__(
         self,
@@ -448,17 +505,18 @@ class KandinskyImageSRMLXPipeline:
         vae_engine: CoreMLVAEEngine,
         model_index: dict[str, Any],
     ) -> None:
-        mx.set_cache_limit(256 * 1024 * 1024)
         self.dit_cache_dir = dit_cache_dir
         self.vae = vae_engine
 
         meta = json.loads((dit_cache_dir / "meta.json").read_text())
         self.bits = int(meta["bits"])
         self.group_size = int(meta["group_size"])
+        self.precision = str(meta.get("precision", "bf16" if self.bits == 0 else f"q{self.bits}"))
         self.num_blocks = int(meta["num_blocks"])
         self.model_dim = int(meta["model_dim"])
         axes_dims = tuple(int(v) for v in meta["axes_dims"])
-        self.scale = sum(axes_dims) ** -0.5
+        self.head_dim = sum(axes_dims)
+        self.scale = self.head_dim**-0.5
         self.baked_timesteps = tuple(float(v) for v in meta["baked_timesteps"])
         baked_latent_size = int(meta["baked_latent_size"])
         self.visual_cond = bool(meta["visual_cond"])
@@ -473,15 +531,32 @@ class KandinskyImageSRMLXPipeline:
 
         self.head = mx.load(str(dit_cache_dir / "head.safetensors"))
         grid = baked_latent_size // 2
-        self.cos, self.sin = build_rope_3d(grid, grid, axes_dims, scale_factor)
-        mx.eval(*self.head.values(), self.cos, self.sin)
+        cos, sin = build_rope_3d(grid, grid, axes_dims, scale_factor)
+        self.cos_2d = mx.contiguous(cos.reshape(grid * grid, self.head_dim // 2))
+        self.sin_2d = mx.contiguous(sin.reshape(grid * grid, self.head_dim // 2))
+        mx.eval(*self.head.values(), self.cos_2d, self.sin_2d)
+
+        self._resident_blocks: list[dict[str, mx.array]] | None = None
+        if _should_keep_blocks_resident(dit_cache_dir, self.num_blocks):
+            mx.set_cache_limit(2 * 1024 * 1024 * 1024)
+            self._resident_blocks = self._load_all_blocks()
+        else:
+            mx.set_cache_limit(256 * 1024 * 1024)
+
+    def _load_all_blocks(self) -> list[dict[str, mx.array]]:
+        blocks: list[dict[str, mx.array]] = []
+        for i in range(self.num_blocks):
+            data = mx.load(str(self.dit_cache_dir / f"block_{i:02d}.safetensors"))
+            blocks.append(data)
+        mx.eval(*(v for blk in blocks for v in blk.values()))
+        return blocks
 
     @classmethod
     def from_pretrained(
         cls,
         model: str | Path,
         *,
-        precision: str = "q4",
+        precision: str = "auto",
         group_size: int = 64,
         cache_root: Path | None = None,
     ) -> KandinskyImageSRMLXPipeline:
@@ -489,10 +564,11 @@ class KandinskyImageSRMLXPipeline:
         model_dir = _resolve_model_dir(model)
         model_index = json.loads((model_dir / "model_index.json").read_text())
         root = cache_root or DEFAULT_CACHE_ROOT
+        resolved_precision = resolve_precision(precision)
         dit_cache = prepare_dit_cache(
             model_dir,
-            root / _cache_key(model_dir, precision, group_size),
-            precision=precision,
+            root / _cache_key(model_dir, resolved_precision, group_size),
+            precision=resolved_precision,
             group_size=group_size,
         )
         tile_size = int(model_index.get("tile_size", 1024))
@@ -502,21 +578,89 @@ class KandinskyImageSRMLXPipeline:
 
     def _linear(self, inp: mx.array, blk: dict[str, mx.array], name: str, has_bias: bool) -> mx.array:
         if self.bits > 0:
-            # Dequantize + BF16 GEMM outperforms quantized_matmul on Apple M5 NAX at seq=4096.
-            weight = mx.dequantize(
+            out = mx.quantized_matmul(
+                inp,
                 blk[f"{name}_wq"],
                 blk[f"{name}_sc"],
                 blk[f"{name}_bi"],
+                transpose=True,
                 group_size=self.group_size,
                 bits=self.bits,
-                dtype=mx.bfloat16,
             )
         else:
-            weight = blk[f"{name}_w"]
-        out = inp @ weight.T
+            out = inp @ blk[f"{name}_w"].T
         if has_bias:
             out = out + blk[f"{name}_b"]
         return out
+
+    def _run_block_w8a8(self, x: mx.array, blk: dict[str, mx.array], t_idx: int) -> mx.array:
+        sa_shift, sa_scale, sa_gate, ff_shift, ff_scale, ff_gate = mx.split(blk["mod_table"][t_idx], 6, axis=-1)
+
+        hq, sh = ln_mod_quant_int8(x, sa_scale, sa_shift)
+        qkv = nax_w8a8_linear(hq, sh, blk["qkv_wq"], blk["qkv_sc"], blk["qkv_b"], gelu=False)
+        q, k, v = qkv_rope_fp16(qkv, blk["q_norm"], blk["k_norm"], self.cos_2d, self.sin_2d)
+        attn = mx.fast.scaled_dot_product_attention(q[None], k[None], v[None], scale=self.scale)[0]
+        aq, sa = attn_transpose_quant_int8(attn)
+        x = nax_w8a8_linear_residual(
+            aq,
+            sa,
+            blk["out_wq"],
+            blk["out_sc"],
+            x,
+            sa_gate,
+            blk["out_b"],
+            blk["xattn_bias"][t_idx],
+        )
+
+        ffq, sff = ln_mod_quant_int8(x, ff_scale, ff_shift)
+        ff1 = nax_w8a8_linear(ffq, sff, blk["ff1_wq"], blk["ff1_sc"], None, gelu=True)
+        ff1q, sff1 = quant_row_int8(ff1)
+        return nax_w8a8_linear_residual(
+            ff1q,
+            sff1,
+            blk["ff2_wq"],
+            blk["ff2_sc"],
+            x,
+            ff_gate,
+            None,
+            None,
+        )
+
+    def _run_block_standard(
+        self,
+        x: mx.array,
+        blk: dict[str, mx.array],
+        t_idx: int,
+        b: int,
+        seq_len: int,
+    ) -> mx.array:
+        sa_shift, sa_scale, sa_gate, ff_shift, ff_scale, ff_gate = mx.split(blk["mod_table"][t_idx], 6, axis=-1)
+        h_in = _pre_ln_bf16(x, sa_scale, sa_shift)
+        qkv = self._linear(h_in, blk, "qkv", True)
+        if b == 1 and self.head_dim <= 128 and self.head_dim % 2 == 0:
+            q, k, v = qkv_rope_fp16(
+                qkv.reshape(seq_len, 3 * self.model_dim),
+                blk["q_norm"],
+                blk["k_norm"],
+                self.cos_2d,
+                self.sin_2d,
+            )
+            attn = mx.fast.scaled_dot_product_attention(q[None], k[None], v[None], scale=self.scale)
+            attn = attn.transpose(0, 2, 1, 3).reshape(b, seq_len, self.model_dim).astype(mx.bfloat16)
+        else:
+            q, k, v = _qk_rope_bf16(
+                qkv,
+                blk["q_norm"],
+                blk["k_norm"],
+                self.cos_2d[None, :, None, :],
+                self.sin_2d[None, :, None, :],
+            )
+            attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
+            attn = attn.transpose(0, 2, 1, 3).reshape(b, seq_len, self.model_dim)
+        attn = self._linear(attn, blk, "out", True)
+        x, h_ff = _post_attn_ln_bf16(x, attn, sa_gate, blk["xattn_bias"][t_idx], ff_scale, ff_shift)
+        ff = self._linear(_gelu_fast(self._linear(h_ff, blk, "ff1", False)), blk, "ff2", False)
+        return _post_ff_bf16(x, ff, ff_gate)
 
     def _infer_dit(self, lq_nhwc_np: np.ndarray, timestep: float) -> np.ndarray:
         t_idx = min(range(len(self.baked_timesteps)), key=lambda i: abs(self.baked_timesteps[i] - timestep))
@@ -531,32 +675,41 @@ class KandinskyImageSRMLXPipeline:
         seq_len = (h // 2) * (w // 2)
         x = inp_latent.reshape(b, h // 2, 2, w // 2, 2, c_in).transpose(0, 1, 3, 2, 4, 5).reshape(b, seq_len, 4 * c_in)
         x = (x.astype(mx.bfloat16) @ self.head["vis_in_w"].T) + self.head["vis_in_b"]
-        mx.eval(x)
 
-        def _load_blk(index: int) -> dict[str, mx.array]:
-            data = mx.load(str(self.dit_cache_dir / f"block_{index:02d}.safetensors"))
-            mx.eval(*data.values())
-            return data
+        use_w8a8 = self.precision == "w8a8"
+        if use_w8a8:
+            x = x.reshape(seq_len, self.model_dim)
 
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            futures = {i: pool.submit(_load_blk, i) for i in range(min(2, self.num_blocks))}
-            for i in range(self.num_blocks):
-                blk = futures.pop(i).result()
-                if i + 2 < self.num_blocks:
-                    futures[i + 2] = pool.submit(_load_blk, i + 2)
+        def _run_block(cur_x: mx.array, blk: dict[str, mx.array]) -> mx.array:
+            if use_w8a8:
+                return self._run_block_w8a8(cur_x, blk, t_idx)
+            return self._run_block_standard(cur_x, blk, t_idx, b, seq_len)
 
-                sa_shift, sa_scale, sa_gate, ff_shift, ff_scale, ff_gate = mx.split(blk["mod_table"][t_idx], 6, axis=-1)
-                h_in = _pre_ln_bf16(x, sa_scale, sa_shift)
-                qkv = self._linear(h_in, blk, "qkv", True)
-                q, k, v = _qk_rope_bf16(qkv, blk["q_norm"], blk["k_norm"], self.cos, self.sin)
-                attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
-                attn = attn.transpose(0, 2, 1, 3).reshape(b, seq_len, self.model_dim)
-                attn = self._linear(attn, blk, "out", True)
-                x, h_ff = _post_attn_ln_bf16(x, attn, sa_gate, blk["xattn_bias"][t_idx], ff_scale, ff_shift)
-                ff = self._linear(_gelu_fast(self._linear(h_ff, blk, "ff1", False)), blk, "ff2", False)
-                x = _post_ff_bf16(x, ff, ff_gate)
-                mx.eval(x)
-                del blk
+        if self._resident_blocks is not None:
+            for i, blk in enumerate(self._resident_blocks):
+                x = _run_block(x, blk)
+                if (i + 1) % 10 == 0:
+                    mx.async_eval(x)
+        else:
+            mx.eval(x)
+
+            def _load_blk(index: int) -> dict[str, mx.array]:
+                data = mx.load(str(self.dit_cache_dir / f"block_{index:02d}.safetensors"))
+                mx.eval(*data.values())
+                return data
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                futures = {i: pool.submit(_load_blk, i) for i in range(min(2, self.num_blocks))}
+                for i in range(self.num_blocks):
+                    blk = futures.pop(i).result()
+                    if i + 2 < self.num_blocks:
+                        futures[i + 2] = pool.submit(_load_blk, i + 2)
+                    x = _run_block(x, blk)
+                    mx.eval(x)
+                    del blk
+
+        if use_w8a8:
+            x = x.reshape(b, seq_len, self.model_dim)
 
         shift, scale = mx.split(self.head["out_mod_table"][t_idx], 2, axis=-1)
         x = (mx.fast.layer_norm(x.astype(mx.float32), None, None, 1e-5) * (scale + 1.0) + shift).astype(mx.bfloat16)
@@ -580,7 +733,7 @@ class KandinskyImageSRMLXPipeline:
         return_dict: bool = True,
         on_progress: Callable[[int, int], None] | None = None,
     ) -> KandinskyImageSROutput | tuple[Any]:
-        """Super-resolve one image using the MLX + CoreML ANE backend."""
+        """Super-resolve one image using the MLX (Metal 4 NAX) + pipelined CoreML ANE backend."""
         upscale_factor = int(upscale_factor)
         if upscale_factor not in self.upscale_factors:
             raise ValueError(f"this model bundle supports upscale_factor {self.upscale_factors}, got {upscale_factor}")
@@ -608,36 +761,66 @@ class KandinskyImageSRMLXPipeline:
         accumulator = np.zeros((3, out_h, out_w), dtype=np.float32)
         weights = np.zeros((1, out_h, out_w), dtype=np.float32)
         cpu = torch.device("cpu")
-        total_tiles = len(tops) * len(lefts)
+
+        tile_specs = [(row, col, top, left) for row, top in enumerate(tops) for col, left in enumerate(lefts)]
+        total_tiles = len(tile_specs)
         completed_tiles = 0
         if on_progress is not None:
             on_progress(0, total_tiles)
 
-        for row, top in enumerate(tops):
-            for col, left in enumerate(lefts):
-                tile = padded[:, :, top : top + lq_tile, left : left + lq_tile]
-                if upscale_factor != 1:
-                    tile = F.interpolate(tile, size=(tile_size, tile_size), mode="bicubic", align_corners=False)
-                tile_nchw = tile.clamp(0.0, 1.0).numpy()
-                lq = self.vae.encode(tile_nchw)
-                corrected = self._infer_dit(lq, timestep)
-                decoded = self.vae.decode(corrected)[0]
+        def _prep_and_encode(spec: tuple[int, int, int, int]) -> np.ndarray:
+            _, _, top, left = spec
+            tile = padded[:, :, top : top + lq_tile, left : left + lq_tile]
+            if upscale_factor != 1:
+                tile = F.interpolate(tile, size=(tile_size, tile_size), mode="bicubic", align_corners=False)
+            return self.vae.encode(tile.clamp(0.0, 1.0).numpy())
 
-                window = boundary_aware_window(
-                    tile_size,
-                    tile_size,
-                    top=row == 0,
-                    bottom=row == len(tops) - 1,
-                    left=col == 0,
-                    right=col == len(lefts) - 1,
-                    device=cpu,
-                ).numpy()[None, :, :]
-                top_hr, left_hr = top * upscale_factor, left * upscale_factor
-                accumulator[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size] += decoded * window
-                weights[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size] += window
+        def _decode_and_blend(spec: tuple[int, int, int, int], corrected: np.ndarray) -> None:
+            row, col, top, left = spec
+            decoded = self.vae.decode(corrected)[0]
+            window = boundary_aware_window(
+                tile_size,
+                tile_size,
+                top=row == 0,
+                bottom=row == len(tops) - 1,
+                left=col == 0,
+                right=col == len(lefts) - 1,
+                device=cpu,
+            ).numpy()[None, :, :]
+            top_hr, left_hr = top * upscale_factor, left * upscale_factor
+            accumulator[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size] += decoded * window
+            weights[:, top_hr : top_hr + tile_size, left_hr : left_hr + tile_size] += window
+
+        def _drain_decode(fut: Future[None] | None) -> None:
+            nonlocal completed_tiles
+            if fut is not None:
+                fut.result()
                 completed_tiles += 1
                 if on_progress is not None:
                     on_progress(completed_tiles, total_tiles)
+
+        if total_tiles == 1:
+            lq = _prep_and_encode(tile_specs[0])
+            corrected = self._infer_dit(lq, timestep)
+            _decode_and_blend(tile_specs[0], corrected)
+            if on_progress is not None:
+                on_progress(1, 1)
+        else:
+            # Overlap ANE (CoreML VAE decode[i-1] + encode[i+1]) with GPU (MLX DiT[i]).
+            with ThreadPoolExecutor(max_workers=1) as ane_pool:
+                enc_fut: Future[np.ndarray] = ane_pool.submit(_prep_and_encode, tile_specs[0])
+                pending_dec: Future[None] | None = None
+
+                for idx, spec in enumerate(tile_specs):
+                    lq = enc_fut.result()
+                    if idx + 1 < total_tiles:
+                        enc_fut = ane_pool.submit(_prep_and_encode, tile_specs[idx + 1])
+
+                    corrected = self._infer_dit(lq, timestep)
+                    _drain_decode(pending_dec)
+                    pending_dec = ane_pool.submit(_decode_and_blend, spec, corrected)
+
+                _drain_decode(pending_dec)
 
         merged = (accumulator / np.maximum(weights, 1e-6))[:, : orig_h * upscale_factor, : orig_w * upscale_factor]
         tensor = torch.from_numpy(np.clip(merged, 0.0, 1.0)).unsqueeze(0)

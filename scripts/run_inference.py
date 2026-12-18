@@ -50,7 +50,7 @@ class InferenceConfig(BaseModel):
     transformer_weights: Path | None = None
     device: str = "mps"
     backend: Literal["auto", "mlx", "torch"] = "auto"
-    precision: Literal["q4", "q8", "bf16"] = "q4"
+    precision: Literal["auto", "w8a8", "q4", "q8", "bf16"] = "auto"
     cache_dir: Path | None = None
     overlap: float = DEFAULT_OVERLAP
     seed: int = 0
@@ -197,10 +197,10 @@ def run(config: InferenceConfig) -> Path:
 )
 @click.option(
     "--precision",
-    type=click.Choice(["q4", "q8", "bf16"]),
-    default="q4",
+    type=click.Choice(["auto", "w8a8", "q4", "q8", "bf16"]),
+    default="auto",
     show_default=True,
-    help="DiT weight precision for the MLX backend.",
+    help="DiT weight precision for the MLX backend ('auto' selects Metal 4 NAX 'w8a8' on M5+).",
 )
 @click.option(
     "--cache-dir",
