@@ -51,6 +51,7 @@ class InferenceConfig(BaseModel):
     device: str = "mps"
     backend: Literal["auto", "mlx", "torch"] = "auto"
     precision: Literal["auto", "w8a8", "q4", "q8", "bf16"] = "auto"
+    fast: bool = False
     cache_dir: Path | None = None
     overlap: float = DEFAULT_OVERLAP
     seed: int = 0
@@ -110,27 +111,34 @@ def seed_everything(seed: int) -> None:
 
 def _should_use_mlx(config: InferenceConfig) -> bool:
     if config.backend == "torch":
-        return False
-    if config.backend == "mlx":
+        use_mlx = False
+    elif config.backend == "mlx":
         if config.transformer_weights is not None:
             raise ValueError("--transformer-weights is only supported with --backend torch")
-        return True
-    # auto: prefer MLX + CoreML ANE on MPS when no custom PyTorch weights are passed and packages are installed
-    if config.device != "mps" or config.transformer_weights is not None:
-        return False
-    return importlib.util.find_spec("mlx.core") is not None and importlib.util.find_spec("coremltools") is not None
+        use_mlx = True
+    else:
+        # auto: prefer MLX + CoreML ANE (or TAEF1 with --fast) on MPS when packages are installed
+        has_mlx = importlib.util.find_spec("mlx.core") is not None
+        has_vae_deps = config.fast or importlib.util.find_spec("coremltools") is not None
+        use_mlx = config.device == "mps" and config.transformer_weights is None and has_mlx and has_vae_deps
+
+    if config.fast and not use_mlx:
+        raise ValueError("--fast is only supported with the MLX backend")
+    return use_mlx
 
 
 def load_pipeline(config: InferenceConfig):
-    """Load the MLX+ANE or PyTorch pipeline according to `config`."""
+    """Load the MLX+ANE (or MLX+TAEF1 fast) or PyTorch pipeline according to `config`."""
     if _should_use_mlx(config):
         from kandinsky_image_sr.mlx_engine import KandinskyImageSRMLXPipeline
 
-        logger.info("Using MLX + CoreML ANE backend (precision={})", config.precision)
+        vae_label = "MLX TAEF1 (--fast)" if config.fast else "CoreML ANE VAE"
+        logger.info("Using MLX + {} backend (precision={})", vae_label, config.precision)
         return KandinskyImageSRMLXPipeline.from_pretrained(
             config.model,
             precision=config.precision,
             cache_root=config.cache_dir,
+            fast=config.fast,
         )
     device = torch.device(config.device)
     if config.transformer_weights is None:
@@ -201,6 +209,12 @@ def run(config: InferenceConfig) -> Path:
     default="auto",
     show_default=True,
     help="DiT weight precision for the MLX backend ('auto' selects Metal 4 NAX 'w8a8' on M5+).",
+)
+@click.option(
+    "--fast",
+    is_flag=True,
+    default=False,
+    help="Use lightweight MLX TAEF1 VAE (~6x faster VAE, instant startup) with the MLX backend.",
 )
 @click.option(
     "--cache-dir",

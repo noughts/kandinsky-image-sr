@@ -76,13 +76,15 @@ def test_prepare_dit_cache_and_infer_roundtrip(tmp_path: Path) -> None:
     assert (cache_dir / "block_01.safetensors").is_file()
 
     class _DummyVAE:
+        uses_ane = True
+
         def encode(self, tile: np.ndarray) -> np.ndarray:
             return np.zeros((1, 4, 4, 4), dtype=np.float32)
 
         def decode(self, latent: np.ndarray) -> np.ndarray:
             return np.full((1, 3, 32, 32), 0.5, dtype=np.float32)
 
-    pipe = KandinskyImageSRMLXPipeline(cache_dir, _DummyVAE(), model_index)  # type: ignore[arg-type]
+    pipe = KandinskyImageSRMLXPipeline(cache_dir, _DummyVAE(), model_index)
     progress_events: list[tuple[int, int]] = []
     result = pipe(
         np.zeros((12, 8, 3), dtype=np.float32),
@@ -99,7 +101,7 @@ def test_prepare_dit_cache_and_infer_roundtrip(tmp_path: Path) -> None:
     # Verify W8A8 cache preparation and inference roundtrip as well
     cache_w8a8 = prepare_dit_cache(bundle_dir, tmp_path / "cache_w8a8", precision="w8a8")
     assert (cache_w8a8 / "meta.json").is_file()
-    pipe_w8a8 = KandinskyImageSRMLXPipeline(cache_w8a8, _DummyVAE(), model_index)  # type: ignore[arg-type]
+    pipe_w8a8 = KandinskyImageSRMLXPipeline(cache_w8a8, _DummyVAE(), model_index)
     res_w8a8 = pipe_w8a8(np.zeros((12, 8, 3), dtype=np.float32), upscale_factor=4, output_type="np")
     assert isinstance(res_w8a8, KandinskyImageSROutput)
     assert res_w8a8.images.shape == (1, 48, 32, 3)
@@ -163,3 +165,43 @@ def test_metal4_nax_kernels_numerical_accuracy() -> None:
     assert (
         mx.linalg.norm(k_arr.astype(mx.float32) - rk[0].astype(mx.float32)) / mx.linalg.norm(rk[0].astype(mx.float32))
     ).item() < 0.01
+
+
+def test_taef1_mlx_vae_engine_roundtrip_shapes() -> None:
+    import mlx.core as mx
+
+    from kandinsky_image_sr.taef1_mlx import TAEF1MLXVAEEngine
+
+    def _add_conv(weights: dict[str, mx.array], prefix: str, out_c: int, in_c: int, has_bias: bool = True) -> None:
+        weights[f"{prefix}.weight"] = mx.zeros((out_c, in_c, 3, 3), dtype=mx.float32)
+        if has_bias:
+            weights[f"{prefix}.bias"] = mx.zeros((out_c,), dtype=mx.float32)
+
+    def _add_block(weights: dict[str, mx.array], prefix: str) -> None:
+        for i in (0, 2, 4):
+            _add_conv(weights, f"{prefix}.conv.{i}", 64, 64, has_bias=True)
+
+    w: dict[str, mx.array] = {}
+    _add_conv(w, "encoder.layers.0", 64, 3, has_bias=True)
+    for idx in (1, 3, 4, 5, 7, 8, 9, 11, 12, 13):
+        _add_block(w, f"encoder.layers.{idx}")
+    for idx in (2, 6, 10):
+        _add_conv(w, f"encoder.layers.{idx}", 64, 64, has_bias=False)
+    _add_conv(w, "encoder.layers.14", 16, 64, has_bias=True)
+
+    _add_conv(w, "decoder.layers.0", 64, 16, has_bias=True)
+    for idx in (2, 3, 4, 7, 8, 9, 12, 13, 14, 17):
+        _add_block(w, f"decoder.layers.{idx}")
+    for idx in (6, 11, 16):
+        _add_conv(w, f"decoder.layers.{idx}", 64, 64, has_bias=False)
+    _add_conv(w, "decoder.layers.18", 3, 64, has_bias=True)
+
+    engine = TAEF1MLXVAEEngine(w)
+    assert engine.uses_ane is False
+    lat = engine.encode(np.full((1, 3, 32, 32), 0.5, dtype=np.float32))
+    assert lat.shape == (1, 4, 4, 16)
+    assert np.isfinite(lat).all()
+    rgb = engine.decode(lat)
+    assert rgb.shape == (1, 3, 32, 32)
+    assert np.isfinite(rgb).all()
+    assert float(rgb.min()) >= 0.0 and float(rgb.max()) <= 1.0
