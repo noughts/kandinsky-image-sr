@@ -1,9 +1,9 @@
 <div align="center">
-  <a href="https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/blob/main/assets/promo.mp4">
-    <img src="assets/promo_poster.png" width="100%" alt="Kandinsky Super Resolution 2.0 promo video">
+  <a href="https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash/blob/main/assets/flash.mp4">
+    <img src="assets/flash_poster.png" width="100%" alt="Kandinsky ImageSR 2.0 Flash — Image Super-Resolution">
   </a>
   <br>
-  <a href="https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0/blob/main/assets/promo.mp4"><b>▶ Watch the video</b></a>
+  <a href="https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash/blob/main/assets/flash.mp4"><b>▶ Watch ImageSR 2.0 Flash</b></a>
 </div>
 
 <br>
@@ -27,6 +27,8 @@
 
 # Kandinsky ImageSR 2.0 (macOS)
 
+**New · [ImageSR 2.0 Flash](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash)** · 2B parameters, one step. [Setup](#kandinsky-imagesr-20-flash)
+
 Diffusers-native inference pipeline for the Kandinsky Image Super-Resolution 2.0 model,
 tailored for macOS (Apple Silicon MPS / CPU).
 A single transformer serves native-resolution enhancement (`x1`) and `x2`/`x4`
@@ -37,6 +39,31 @@ visual modulation for 26 timesteps.
 [GGUF Q8_0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-GGUF) ·
 [INT8 ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-INT8-ConvRot) ·
 [W4A8 ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-W4A8-ConvRot)
+
+## Kandinsky ImageSR 2.0 Flash
+
+[Watch Flash](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash/blob/main/assets/flash.mp4) ·
+[BF16](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash) ·
+[GGUF Q8_0](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-GGUF) ·
+[INT8 ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-INT8-ConvRot) ·
+[W4A8 ConvRot](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash-W4A8-ConvRot)
+
+Flash is a one-step, prompt-free 2B image super-resolution model supporting ×1, ×2, and ×4
+with creativity levels 0–8 (default 4). It has 47 visual blocks with sliding 31 × 31
+token neighborhood attention over a shared latent grid, boundary-aware Hann VAE blending,
+and wavelet low-frequency color correction.
+
+On macOS, run Flash with the PyTorch backend (pure PyTorch neighborhood SDPA):
+
+```bash
+python scripts/run_inference.py --input input.png --backend torch \
+    --model kandinskylab/Kandinsky-ImageSR-2.0-Flash --upscale-factor 4 --creativity 4
+```
+
+For the original 4B model with the PyTorch backend, pass `--accelerate` (or call
+`pipe.enable_acceleration()`) to enable the FP32-residual single-image path, and
+`--taef1` (or `pipe.use_taef1()`) to swap in the optional [TAEF1](https://huggingface.co/madebyollin/taef1)
+tiny autoencoder. On the MLX backend, use `--fast` for the pure MLX FP16 TAEF1 VAE.
 
 ## Install
 

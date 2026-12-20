@@ -10,7 +10,7 @@ from typing import Any, ClassVar
 import numpy as np
 import torch
 import torch.nn.functional as F
-from diffusers import DiffusionPipeline
+from diffusers import AutoencoderTiny, DiffusionPipeline
 from diffusers.utils import BaseOutput
 from PIL import Image
 
@@ -152,15 +152,35 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
             return torch.autocast(device_type="mps", dtype=dtype)
         return nullcontext()
 
+    def enable_acceleration(self):
+        """Use the optimized single-image transformer."""
+        if getattr(self.transformer.config, "baked_visual_modulation", False):
+            self.transformer.accelerated = True
+        return self
+
+    def use_taef1(self, source="madebyollin/taef1", **kwargs):
+        """Replace the FLUX autoencoder with the optional, lossy tiny autoencoder."""
+        device = next(self.vae.parameters()).device
+        tiny = AutoencoderTiny.from_pretrained(source, torch_dtype=self._vae_dtype(), **kwargs)
+        self.register_modules(vae=tiny.eval().to(device=device, memory_format=torch.channels_last))
+        return self
+
     def _encode(self, pixels: torch.Tensor, device: torch.device) -> torch.Tensor:
         vae_input = (pixels * 2.0 - 1.0).to(device=device, dtype=self._vae_dtype())
         encoded = self.vae.encode(vae_input)
+        if isinstance(self.vae, AutoencoderTiny):
+            return encoded.latents.float() + 0.1159 * 0.3611
         latent_dist = encoded.latent_dist if hasattr(encoded, "latent_dist") else encoded[0]
         latents = latent_dist.mode()
         return latents.float() * float(self.vae.config.scaling_factor)
 
     def _decode(self, latents: torch.Tensor) -> torch.Tensor:
-        scaled = (latents / float(self.vae.config.scaling_factor)).to(dtype=self._vae_dtype())
+        scaled = (
+            latents - 0.1159 * 0.3611
+            if isinstance(self.vae, AutoencoderTiny)
+            else latents / float(self.vae.config.scaling_factor)
+        )
+        scaled = scaled.to(dtype=self._vae_dtype())
         with self._autocast(latents.device, self._vae_dtype()):
             decoded = self.vae.decode(scaled)
         if hasattr(decoded, "sample"):
@@ -173,6 +193,9 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         self, pixels: torch.Tensor, timestep: float, device: torch.device, timestep_index: torch.Tensor | None = None
     ) -> torch.Tensor:
         lq = self._encode(pixels, device)
+        return self._decode(self._predict_latents(lq, timestep, device, timestep_index))
+
+    def _predict_latents(self, lq, timestep, device, timestep_index):
         batch, _, height, width = lq.shape
         latent = lq.permute(0, 2, 3, 1).unsqueeze(1)
         use_visual_condition = bool(getattr(self.transformer.config, "visual_cond", False))
@@ -220,8 +243,7 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         elif hasattr(prediction, "sample"):
             prediction = prediction.sample
         prediction = prediction.squeeze(1).permute(0, 3, 1, 2).float()
-        corrected = lq - timestep * prediction
-        return self._decode(corrected)
+        return lq - timestep * prediction
 
     @torch.no_grad()
     def __call__(
@@ -280,6 +302,11 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         if isinstance(self.transformer, KandinskyImageSRBakedTransformer3DModel):
             model_t = torch.tensor([timestep * 1000.0], dtype=torch.float32, device="cpu")
             timestep_index = self.transformer._timestep_indices(model_t).to(device)
+        if getattr(self.transformer.config, "flash_layout", None) is not None:
+            from .fast import run_flash
+
+            tensor = run_flash(self, input_tensor, upscale_factor, timestep, timestep_index, device, tile_size, overlap)
+            return self._format_output(tensor, output_type, return_dict)
         output_h, output_w = padded.shape[-2] * upscale_factor, padded.shape[-1] * upscale_factor
         accumulator = torch.zeros(1, 3, output_h, output_w, device=device)
         weights = torch.zeros(1, 1, output_h, output_w, device=device)
@@ -312,6 +339,10 @@ class KandinskyImageSRPipeline(DiffusionPipeline):
         tensor = (accumulator / weights.clamp_min(1e-6))[
             :, :, : original_h * upscale_factor, : original_w * upscale_factor
         ].cpu()
+        return self._format_output(tensor, output_type, return_dict)
+
+    @staticmethod
+    def _format_output(tensor, output_type, return_dict):
         if output_type == "pil":
             output: Any = [tensor_to_pil(tensor)]
         elif output_type == "np":

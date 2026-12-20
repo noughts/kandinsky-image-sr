@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kandinsky-image-sr"
-version = "1.1.3"
+version = "1.2.0"
 description = "Diffusers pipeline for Kandinsky Image Super-Resolution 2.0"
 readme = "README.md"
 requires-python = ">=3.10"

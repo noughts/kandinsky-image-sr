@@ -52,6 +52,8 @@ class InferenceConfig(BaseModel):
     backend: Literal["auto", "mlx", "torch"] = "auto"
     precision: Literal["auto", "w8a8", "q4", "q8", "bf16"] = "auto"
     fast: bool = False
+    accelerate: bool = False
+    taef1: bool = False
     cache_dir: Path | None = None
     overlap: float = DEFAULT_OVERLAP
     seed: int = 0
@@ -118,12 +120,17 @@ def _should_use_mlx(config: InferenceConfig) -> bool:
     elif config.backend == "mlx":
         if config.transformer_weights is not None:
             raise ValueError("--transformer-weights is only supported with --backend torch")
+        if config.accelerate or config.taef1:
+            raise ValueError("--accelerate and --taef1 are only supported with --backend torch")
         use_mlx = True
     else:
         # auto: prefer MLX + CoreML ANE (or TAEF1 with --fast) on MPS when packages are installed
-        has_mlx = importlib.util.find_spec("mlx.core") is not None
-        has_vae_deps = config.fast or importlib.util.find_spec("coremltools") is not None
-        use_mlx = config.device == "mps" and config.transformer_weights is None and has_mlx and has_vae_deps
+        if config.accelerate or config.taef1 or config.device != "mps" or config.transformer_weights is not None:
+            use_mlx = False
+        else:
+            has_mlx = importlib.util.find_spec("mlx") is not None and importlib.util.find_spec("mlx.core") is not None
+            has_vae_deps = config.fast or importlib.util.find_spec("coremltools") is not None
+            use_mlx = has_mlx and has_vae_deps
 
     if config.fast and not use_mlx:
         raise ValueError("--fast is only supported with the MLX backend")
@@ -145,8 +152,15 @@ def load_pipeline(config: InferenceConfig):
         )
     device = torch.device(config.device)
     if config.transformer_weights is None:
-        return KandinskyImageSRPipeline.from_pretrained(config.model, dtype=torch.bfloat16).to(device)
-    return load_quantized_pipeline(config.model, config.transformer_weights, device)
+        pipe = KandinskyImageSRPipeline.from_pretrained(config.model, dtype=torch.bfloat16).to(device)
+    else:
+        pipe = load_quantized_pipeline(config.model, config.transformer_weights, device)
+    if config.taef1:
+        pipe.use_taef1()
+    flash = getattr(pipe.transformer.config, "flash_layout", None) is not None
+    if config.accelerate or flash:
+        pipe.enable_acceleration()
+    return pipe
 
 
 def run(config: InferenceConfig) -> Path:
@@ -200,6 +214,16 @@ def run(config: InferenceConfig) -> Path:
     help="ImageSR GGUF or INT8/W4A8 ConvRot file.",
 )
 @click.option("--device", default="mps", show_default=True)
+@click.option(
+    "--accelerate",
+    is_flag=True,
+    help="Optimized original model inference with the PyTorch backend. Automatic for Flash.",
+)
+@click.option(
+    "--taef1",
+    is_flag=True,
+    help="Use the optional tiny autoencoder instead of FLUX with the PyTorch backend.",
+)
 @click.option(
     "--backend",
     type=click.Choice(["auto", "mlx", "torch"]),

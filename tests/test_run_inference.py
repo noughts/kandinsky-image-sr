@@ -154,3 +154,22 @@ def test_cli_fast_flag_passes_config_and_rejects_torch_backend(
 
     with pytest.raises(ValueError, match="--fast is only supported with the MLX backend"):
         run_inference._should_use_mlx(run_inference.InferenceConfig(input_path=input_path, backend="torch", fast=True))
+
+
+@pytest.mark.parametrize("flag", ["accelerate", "taef1"])
+def test_torch_only_flags_select_torch_in_auto_and_reject_mlx(
+    run_inference: ModuleType,
+    tmp_path: Path,
+    flag: str,
+) -> None:
+    input_path = tmp_path / "sample.png"
+    assert (
+        run_inference._should_use_mlx(
+            run_inference.InferenceConfig(input_path=input_path, backend="auto", **{flag: True})
+        )
+        is False
+    )
+    with pytest.raises(ValueError, match="--accelerate and --taef1 are only supported with --backend torch"):
+        run_inference._should_use_mlx(
+            run_inference.InferenceConfig(input_path=input_path, backend="mlx", **{flag: True})
+        )
