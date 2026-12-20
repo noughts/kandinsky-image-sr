@@ -1,0 +1,27 @@
+<details class="detail-view" hidden>
+  <summary>Inspect details</summary>
+  <p>Drag the square on either preview to compare the same area.</p>
+  <div class="detail-controls">
+    <label>Crop size <input data-crop-size type="range" min="1" max="512" value="256"></label>
+    <output data-crop-size-label></output>
+    <button type="button" data-actual-size title="One image pixel per screen pixel">1:1</button>
+  </div>
+  <div class="detail-pair">
+    <div>
+      <div class="detail-caption">Reference</div>
+      <div class="detail-overview" data-overview tabindex="0" role="group" aria-label="Move reference crop with arrow keys">
+        <img alt="Reference overview" draggable="false"><div class="detail-square"></div>
+      </div>
+    </div>
+    <div>
+      <div class="detail-caption">ImageSR</div>
+      <div class="detail-overview" data-overview tabindex="0" role="group" aria-label="Move ImageSR crop with arrow keys">
+        <img alt="ImageSR overview" draggable="false"><div class="detail-square"></div>
+      </div>
+    </div>
+  </div>
+  <div class="detail-pair">
+    <canvas data-crop aria-label="Reference detail"></canvas>
+    <canvas data-crop aria-label="ImageSR detail"></canvas>
+  </div>
+</details>

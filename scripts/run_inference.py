@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Super-resolve one image with Kandinsky ImageSR 2.0.
 
+The default backend is PyTorch SDPA. Select FlashAttention with `--attention`.
+
 Example:
-    python scripts/run_inference.py --input input.png --upscale-factor 4
+    python scripts/run_inference.py --input input.png --output output.png --upscale-factor 4
 """
 
 from __future__ import annotations
 
-import importlib.util
 import random
 import time
 from pathlib import Path
@@ -17,94 +18,37 @@ import click
 import numpy as np
 import torch
 from loguru import logger
-from PIL import Image
 from pydantic import BaseModel, Field
 
 from kandinsky_image_sr import KandinskyImageSRPipeline
-from kandinsky_image_sr.pipeline import DEFAULT_OVERLAP
+from kandinsky_image_sr.attention import AttentionBackend, configure_attention
 from kandinsky_image_sr.png import save_png
 from kandinsky_image_sr.quantization import load_quantized_pipeline
 
 DEFAULT_MODEL = "kandinskylab/Kandinsky-ImageSR-2.0"
-
-_FORMAT_EXTENSIONS: dict[str, str] = {
-    "BMP": ".bmp",
-    "GIF": ".gif",
-    "JPEG": ".jpg",
-    "MPO": ".jpg",
-    "PNG": ".png",
-    "TIFF": ".tiff",
-    "WEBP": ".webp",
-}
 
 
 class InferenceConfig(BaseModel):
     """Settings for a single-image super-resolution run."""
 
     input_path: Path
-    output_path: Path | None = None
+    output_path: Path
     model: str = DEFAULT_MODEL
     upscale_factor: Literal[1, 2, 4] = 4
     creativity: int | None = Field(default=None, ge=0, le=8)
     one_step_t: float | None = None
+    attention: AttentionBackend = AttentionBackend.NATIVE
     transformer_weights: Path | None = None
-    device: str = "mps"
-    backend: Literal["auto", "mlx", "torch"] = "auto"
-    precision: Literal["auto", "w8a8", "q4", "q8", "bf16"] = "auto"
-    fast: bool = False
+    compile_vae_decoder: bool = False
+    compile_vae_encoder: bool = False
+    autotune_vae: bool = False
     accelerate: bool = False
     taef1: bool = False
-    cache_dir: Path | None = None
-    overlap: float = DEFAULT_OVERLAP
+    compile_dit: bool = False
+    device: str = "cuda"
+    secondary_device: str | None = None
+    overlap: float | None = None
     seed: int = 0
-
-
-def _is_writable_extension(suffix: str) -> bool:
-    if not suffix:
-        return False
-    ext = suffix.lower()
-    Image.preinit()
-    fmt = Image.EXTENSION.get(ext)
-    if fmt is None:
-        Image.init()
-        fmt = Image.EXTENSION.get(ext)
-    return fmt is not None and fmt in Image.SAVE
-
-
-def _extension_for_format(image_format: str | None) -> str:
-    if not image_format:
-        return ".png"
-    upper = image_format.upper()
-    if upper in _FORMAT_EXTENSIONS:
-        return _FORMAT_EXTENSIONS[upper]
-    Image.init()
-    if upper in Image.SAVE:
-        for ext, fmt in Image.registered_extensions().items():
-            if fmt == upper:
-                return ext
-    return ".png"
-
-
-def detect_image_format(path: Path) -> str | None:
-    """Read the image format of `path` using Pillow."""
-    with Image.open(path) as img:
-        return img.format
-
-
-def resolve_output_path(
-    input_path: Path,
-    output_path: Path | None,
-    upscale_factor: int,
-    input_format: str | None = None,
-    *,
-    fast: bool = False,
-) -> Path:
-    """Return `output_path` when given, or derive `<stem>_x<factor>[_fast]<ext>` alongside `input_path`."""
-    if output_path is not None:
-        return output_path
-    suffix = input_path.suffix if _is_writable_extension(input_path.suffix) else _extension_for_format(input_format)
-    fast_suffix = "_fast" if fast else ""
-    return input_path.with_name(f"{input_path.stem}_x{upscale_factor}{fast_suffix}{suffix}")
 
 
 def seed_everything(seed: int) -> None:
@@ -114,42 +58,8 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
 
 
-def _should_use_mlx(config: InferenceConfig) -> bool:
-    if config.backend == "torch":
-        use_mlx = False
-    elif config.backend == "mlx":
-        if config.transformer_weights is not None:
-            raise ValueError("--transformer-weights is only supported with --backend torch")
-        if config.accelerate or config.taef1:
-            raise ValueError("--accelerate and --taef1 are only supported with --backend torch")
-        use_mlx = True
-    else:
-        # auto: prefer MLX + CoreML ANE (or TAEF1 with --fast) on MPS when packages are installed
-        if config.accelerate or config.taef1 or config.device != "mps" or config.transformer_weights is not None:
-            use_mlx = False
-        else:
-            has_mlx = importlib.util.find_spec("mlx") is not None and importlib.util.find_spec("mlx.core") is not None
-            has_vae_deps = config.fast or importlib.util.find_spec("coremltools") is not None
-            use_mlx = has_mlx and has_vae_deps
-
-    if config.fast and not use_mlx:
-        raise ValueError("--fast is only supported with the MLX backend")
-    return use_mlx
-
-
-def load_pipeline(config: InferenceConfig):
-    """Load the MLX+ANE (or MLX+TAEF1 fast) or PyTorch pipeline according to `config`."""
-    if _should_use_mlx(config):
-        from kandinsky_image_sr.mlx_engine import KandinskyImageSRMLXPipeline
-
-        vae_label = "MLX TAEF1 (--fast)" if config.fast else "CoreML ANE VAE"
-        logger.info("Using MLX + {} backend (precision={})", vae_label, config.precision)
-        return KandinskyImageSRMLXPipeline.from_pretrained(
-            config.model,
-            precision=config.precision,
-            cache_root=config.cache_dir,
-            fast=config.fast,
-        )
+def load_pipeline(config: InferenceConfig) -> KandinskyImageSRPipeline:
+    """Load the pipeline in bfloat16 and switch it to the requested attention backend."""
     device = torch.device(config.device)
     if config.transformer_weights is None:
         pipe = KandinskyImageSRPipeline.from_pretrained(config.model, dtype=torch.bfloat16).to(device)
@@ -159,21 +69,39 @@ def load_pipeline(config: InferenceConfig):
         pipe.use_taef1()
     flash = getattr(pipe.transformer.config, "flash_layout", None) is not None
     if config.accelerate or flash:
+        if config.compile_dit or config.attention not in (AttentionBackend.NATIVE, AttentionBackend.AUTO):
+            raise ValueError("Flash and --accelerate require native attention and --compile-dit off")
         pipe.enable_acceleration()
+    if config.compile_vae_decoder or config.autotune_vae:
+        pipe.compile_vae_decoder(autotune=config.autotune_vae)
+    if config.compile_vae_encoder or config.autotune_vae:
+        pipe.compile_vae_encoder(autotune=config.autotune_vae)
+    backend = (
+        AttentionBackend.NATIVE
+        if flash or config.accelerate
+        else configure_attention(pipe.transformer, config.attention, device)
+    )
+    if config.compile_dit:
+        pipe.compile_transformer_blocks()
+    logger.info("Attention backend: {} (requested: {})", backend.value, config.attention.value)
     return pipe
 
 
-def run(config: InferenceConfig) -> Path:
-    """Super-resolve `config.input_path` and save the result to the resolved output path."""
-    output_path = resolve_output_path(
-        config.input_path,
-        config.output_path,
-        config.upscale_factor,
-        input_format=detect_image_format(config.input_path) if config.output_path is None else None,
-        fast=config.fast,
-    )
+def run(config: InferenceConfig) -> None:
+    """Super-resolve `config.input_path` and save the result to `config.output_path`."""
     seed_everything(config.seed)
+    if config.secondary_device is not None:
+        primary, secondary = torch.device(config.device), torch.device(config.secondary_device)
+        if primary.type != "cuda" or secondary.type != "cuda":
+            raise click.UsageError("--secondary-device requires two CUDA devices")
+        primary_index = torch.cuda.current_device() if primary.index is None else primary.index
+        secondary_index = torch.cuda.current_device() if secondary.index is None else secondary.index
+        if primary_index == secondary_index:
+            raise click.UsageError("--secondary-device must differ from --device")
     pipe = load_pipeline(config)
+    replica = None
+    if config.secondary_device is not None:
+        replica = load_pipeline(config.model_copy(update={"device": config.secondary_device}))
     start = time.perf_counter()
     with torch.inference_mode():
         result = pipe(
@@ -181,29 +109,23 @@ def run(config: InferenceConfig) -> Path:
             upscale_factor=config.upscale_factor,
             one_step_t=config.one_step_t,
             creativity=config.creativity,
+            secondary_pipeline=replica,
             overlap=config.overlap,
         )
     image = result.images[0]
     logger.info("Upscaled x{} to {}x{} in {:.2f} s", config.upscale_factor, *image.size, time.perf_counter() - start)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    config.output_path.parent.mkdir(parents=True, exist_ok=True)
     start = time.perf_counter()
-    if output_path.suffix.lower() == ".png":
-        save_png(image, output_path)
+    if config.output_path.suffix.lower() == ".png":
+        save_png(image, config.output_path)
     else:
-        image.save(output_path)
-    logger.info("Saved {} in {:.2f} s", output_path, time.perf_counter() - start)
-    return output_path
+        image.save(config.output_path)
+    logger.info("Saved {} in {:.2f} s", config.output_path, time.perf_counter() - start)
 
 
 @click.command()
 @click.option("--input", "input_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), required=True)
-@click.option(
-    "--output",
-    "output_path",
-    type=click.Path(dir_okay=False, path_type=Path),
-    default=None,
-    help="Output image path. Defaults to `<input_stem>_x<upscale_factor>[_fast]<ext>` alongside the input.",
-)
+@click.option("--output", "output_path", type=click.Path(dir_okay=False, path_type=Path), required=True)
 @click.option("--model", default=DEFAULT_MODEL, show_default=True, help="HF repo id or local bundle path.")
 @click.option("--upscale-factor", type=click.Choice(["1", "2", "4"]), default="4", show_default=True)
 @click.option("--creativity", type=click.IntRange(0, 8), default=None, help="Calibrated level 0..8.")
@@ -211,52 +133,24 @@ def run(config: InferenceConfig) -> Path:
 @click.option(
     "--transformer-weights",
     type=click.Path(exists=True, path_type=Path),
-    help="ImageSR GGUF or INT8/W4A8 ConvRot file.",
+    help="ImageSR GGUF or INT8/W4A8 ConvRot file, or FP8 directory.",
 )
-@click.option("--device", default="mps", show_default=True)
+@click.option("--compile-vae-decoder", is_flag=True, help="Compile the decoder on the first image.")
+@click.option("--compile-vae-encoder", is_flag=True, help="Compile the encoder on the first image.")
+@click.option("--autotune-vae", is_flag=True, help="Compile and autotune both VAE stages on the first image.")
+@click.option("--accelerate", is_flag=True, help="Optimized original model inference. Automatic for Flash.")
+@click.option("--taef1", is_flag=True, help="Use the optional tiny autoencoder instead of FLUX.")
+@click.option("--compile-dit", is_flag=True, help="Compile repeated transformer blocks on the first image.")
 @click.option(
-    "--accelerate",
-    is_flag=True,
-    help="Optimized original model inference with the PyTorch backend. Automatic for Flash.",
-)
-@click.option(
-    "--taef1",
-    is_flag=True,
-    help="Use the optional tiny autoencoder instead of FLUX with the PyTorch backend.",
-)
-@click.option(
-    "--backend",
-    type=click.Choice(["auto", "mlx", "torch"]),
-    default="auto",
+    "--attention",
+    type=click.Choice([backend.value for backend in AttentionBackend]),
+    default=AttentionBackend.NATIVE.value,
     show_default=True,
-    help="Inference backend: 'mlx' uses MLX block-streaming DiT + CoreML ANE VAE.",
+    help="auto: FlashAttention-2 when available, PyTorch SDPA otherwise.",
 )
-@click.option(
-    "--precision",
-    type=click.Choice(["auto", "w8a8", "q4", "q8", "bf16"]),
-    default="auto",
-    show_default=True,
-    help="DiT weight precision for the MLX backend ('auto' selects Metal 4 NAX 'w8a8' on M5+).",
-)
-@click.option(
-    "--fast",
-    is_flag=True,
-    default=False,
-    help="Use lightweight MLX TAEF1 VAE (~6x faster VAE, instant startup) with the MLX backend.",
-)
-@click.option(
-    "--cache-dir",
-    type=click.Path(file_okay=False, path_type=Path),
-    default=None,
-    help="Directory for cached MLX/CoreML weights.",
-)
-@click.option(
-    "--overlap",
-    type=click.FloatRange(0, 1, max_open=True),
-    default=DEFAULT_OVERLAP,
-    show_default=True,
-    help="Tile overlap fraction.",
-)
+@click.option("--device", default="cuda", show_default=True)
+@click.option("--secondary-device", help="Second CUDA device for tile parallelism.")
+@click.option("--overlap", type=click.FloatRange(0, 1, max_open=True), help="Overlap fraction. Defaults to the model.")
 @click.option("--seed", type=int, default=0, show_default=True)
 def main(**options: object) -> None:
     """Super-resolve one image with Kandinsky ImageSR 2.0."""

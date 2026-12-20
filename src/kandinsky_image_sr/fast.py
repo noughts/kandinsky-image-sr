@@ -1,11 +1,11 @@
 """Single-image BF16 inference. Flash uses sliding two-dimensional neighborhoods."""
 
+import contextlib
 import math
+import warnings
 
 import torch
 import torch.nn.functional as F
-
-from .baked_transformer import non_affine_layer_norm
 
 
 def neighborhood_sdpa(q, k, v, window):
@@ -39,6 +39,18 @@ def neighborhood_sdpa(q, k, v, window):
 def neighborhood(q, k, v):
     window = min(31, q.shape[1], q.shape[2])
     window -= 1 - window % 2
+    if q.is_cuda and window == 31:
+        try:
+            from natten.functional import na2d
+
+            options = {}
+            if torch.cuda.get_device_capability(q.device) == (8, 9):
+                options = dict(backend="cutlass-fna", q_tile_shape=(16, 2), kv_tile_shape=(16, 8))
+            return na2d(q, k, v.contiguous(), kernel_size=(window, window), dilation=1, **options)
+        except torch.cuda.OutOfMemoryError:
+            raise
+        except (ImportError, OSError, RuntimeError, ValueError, TypeError, NotImplementedError) as exc:
+            warnings.warn(f"NATTEN unavailable ({exc}). Using slower neighborhood SDPA.", stacklevel=2)
     return neighborhood_sdpa(q, k, v, window)
 
 
@@ -57,7 +69,7 @@ def _rotate(t, norm, rope):
 
 
 def _norm(x, shift, scale):
-    return (non_affine_layer_norm(x) * (1 + scale.float()) + shift.float()).bfloat16()
+    return (F.layer_norm(x, (2560,)) * (1 + scale.float()) + shift.float()).bfloat16()
 
 
 def _add(x, y, g, b=None):
@@ -71,28 +83,36 @@ def predict(model, hidden, indices, time_embed):
     h, w = hidden.size(2) // 2, hidden.size(3) // 2
     x = model.visual_embeddings(hidden).reshape(1, h * w, 2560).float()
     rope = _rope(h, w, x.device)
+    fused = None
+    if x.is_cuda and getattr(model, "use_fused", True) and torch.cuda.get_device_capability(x.device)[0] >= 8:
+        with contextlib.suppress(ImportError, OSError):
+            from . import _fused as fused
+    norm, update = (fused.norm, fused.update) if fused else (_norm, _add)
     for i, block in enumerate(model.visual_transformer_blocks):
         if flash and i == 35:
             x.add_(model.bridge(x.bfloat16()).float()).add_(model.bridge_bias)
         m = block.visual_modulation_table.index_select(0, indices).view(1, 1, -1).chunk(6, -1)
         bias = block.xattn_bias_table.index_select(0, indices).view(1, 1, -1)
         a = block.self_attention
-        inputs = _norm(x, m[0], m[1])
+        inputs = norm(x, m[0], m[1])
         projections = (
             a.qkv(inputs).chunk(3, -1) if flash else (a.to_query(inputs), a.to_key(inputs), a.to_value(inputs))
         )
         q, k, v = (p.reshape(1, h * w, -1, 128) for p in projections)
         del projections, inputs
-        q, k = _rotate(q, a.query_norm, rope), _rotate(k, a.key_norm, rope)
+        if fused:
+            q, k = fused.norm_rope(q, k, rope, a.query_norm, a.key_norm)
+        else:
+            q, k = _rotate(q, a.query_norm, rope), _rotate(k, a.key_norm, rope)
         if flash:
             y = neighborhood(*(t.unflatten(1, (h, w)) for t in (q, k, v)))
         else:
             y = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
         del q, k, v
-        _add(x, a.out_layer(y.reshape(1, h * w, -1)), m[2], bias)
+        update(x, a.out_layer(y.reshape(1, h * w, -1)), m[2], bias)
         del y
         for chunk in x.split(32768, dim=1):
-            _add(chunk, block.feed_forward(_norm(chunk, m[3], m[4])), m[5])
+            update(chunk, block.feed_forward(norm(chunk, m[3], m[4])), m[5])
     return model.out_layer(x.reshape(1, 1, h, w, 2560), None, time_embed)
 
 

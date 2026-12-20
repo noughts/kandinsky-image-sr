@@ -1,0 +1,43 @@
+.detail-view {
+  border: 1px solid var(--border-color-primary);
+  border-radius: 0.75rem;
+  padding: 0.75rem 1rem 1rem;
+  scroll-margin-top: 1rem;
+}
+.detail-view summary { cursor: pointer; font-weight: 600; }
+.detail-view p { color: var(--body-text-color-subdued); margin: 0.5rem 0; }
+.detail-controls, .detail-controls label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+.detail-controls { margin-bottom: 0.65rem; }
+.detail-controls button {
+  border: 1px solid var(--border-color-primary);
+  border-radius: 0.4rem;
+  background: var(--background-fill-secondary);
+  color: inherit;
+  cursor: pointer;
+  padding: 0.25rem 0.6rem;
+}
+.detail-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem; }
+.detail-caption { font-weight: 600; margin-bottom: 0.3rem; }
+.detail-overview {
+  position: relative;
+  height: clamp(5.5rem, 22vh, 13rem);
+  overflow: hidden;
+  cursor: crosshair;
+  touch-action: none;
+}
+.detail-overview img { width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+.detail-square {
+  position: absolute;
+  display: none;
+  box-sizing: border-box;
+  border: 2px solid #fdfdfd;
+  box-shadow: 0 0 0 1px #131313;
+  pointer-events: none;
+}
+.detail-pair canvas { display: block; width: 100%; aspect-ratio: 1; margin-top: 0.5rem; }
+.detail-overview, .detail-pair canvas { background: #131313; border-radius: 0.35rem; }
