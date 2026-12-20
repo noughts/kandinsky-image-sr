@@ -85,11 +85,22 @@ def _load_gguf_transformer(model: str, weights: Path, device: torch.device):
     return transformer.to(device=device).requires_grad_(False).eval()
 
 
+class _ConvRotLinear(nn.Linear):
+    """Keep the CUDA 12 fallback local to this layer in standalone inference."""
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        from comfy_kitchen import registry
+
+        with registry.use_backend(self.backend):
+            return super().forward(input)
+
+
 def _load_convrot_transformer(model: str, weights: Path, device: torch.device):
     from accelerate import init_empty_weights
     from safetensors import safe_open
 
     try:
+        from comfy_kitchen import registry
         from comfy_kitchen.tensor import QuantizedTensor
     except ImportError as error:
         message = "ImageSR ConvRot requires comfy-kitchen. Install kandinsky-image-sr[convrot]."
@@ -102,6 +113,9 @@ def _load_convrot_transformer(model: str, weights: Path, device: torch.device):
         transformer = cls.from_config(config)
     expected = transformer.state_dict()
     quantizable = image_sr_linear_weights(transformer)
+    cuda_version = torch.version.cuda
+    # ComfyUI already disables the CUDA 13 kernels on PyTorch cu12x.
+    use_reference = bool(cuda_version and int(cuda_version.split(".")[0]) < 13 and registry.is_available("cuda"))
     tensors = {}
     with safe_open(weights, framework="pt", device="cpu") as state:
         if (state.metadata() or {}).get(GGUF_CONFIG) != gguf_config(config):
@@ -138,6 +152,16 @@ def _load_convrot_transformer(model: str, weights: Path, device: torch.device):
                 quant = layers[name]
                 data, layout, params = _read_convrot_weight(state, layer, value, reference.shape, quant, device)
                 tensors[name] = nn.Parameter(QuantizedTensor(data, layout, params), requires_grad=False)
+                if use_reference and device.type == "cuda":
+                    backend = (
+                        "triton" if quant["format"] == W4A8_FORMAT and registry.is_available("triton") else "eager"
+                    )
+                    linear = transformer.get_submodule(layer)
+                    replacement = _ConvRotLinear(
+                        linear.in_features, linear.out_features, bias=linear.bias is not None, device="meta"
+                    )
+                    replacement.backend = backend
+                    transformer.set_submodule(layer, replacement)
             else:
                 if value.shape != reference.shape or not value.is_floating_point():
                     raise ValueError(f"Expected a matching floating-point ImageSR tensor for {name}")
@@ -215,16 +239,30 @@ def _read_convrot_weight(state, layer, value, shape, quant, device):
 
 
 def load_quantized_pipeline(
-    model: str, weights: str | Path, device: str | torch.device = "mps"
+    model: str, weights: str | Path, device: str | torch.device = "cuda"
 ) -> KandinskyImageSRPipeline:
-    """Use a local GGUF or ConvRot Safetensors transformer with ImageSR."""
+    """Use a local GGUF, ConvRot Safetensors or TorchAO transformer with ImageSR."""
     device = torch.device(device)
     weights = Path(weights)
-    loaders = {".gguf": _load_gguf_transformer, ".safetensors": _load_convrot_transformer}
-    loader = loaders.get(weights.suffix.lower()) if weights.is_file() else None
-    if loader is None:
-        raise ValueError("weights must point to ImageSR GGUF or ConvRot Safetensors")
-    transformer = loader(model, weights, device)
+    if weights.is_file() and weights.suffix.lower() == ".gguf":
+        transformer = _load_gguf_transformer(model, weights, device)
+    elif weights.is_file() and weights.suffix.lower() == ".safetensors":
+        transformer = _load_convrot_transformer(model, weights, device)
+    elif weights.is_dir():
+        if device.type != "cuda" or torch.cuda.get_device_capability(device) < (8, 9):
+            raise ValueError("TorchAO FP8 ImageSR requires an NVIDIA GPU with compute capability 8.9 or newer")
+        # Diffusers casts during reload. TorchAO needs the normal Tensor subclass
+        # dispatch here, even if the caller wraps a whole workflow in inference mode.
+        with torch.inference_mode(False), torch.no_grad():
+            transformer = KandinskyImageSRBakedTransformer3DModel.from_pretrained(
+                weights, dtype=torch.bfloat16, device_map={"": str(device)}, local_files_only=True
+            )
+        base_config = transformer.load_config(model, subfolder="transformer")
+        actual = {key: transformer.config[key] for key in base_config if not key.startswith("_")}
+        if gguf_config(base_config) != gguf_config(actual):
+            raise ValueError("Quantized transformer config does not match the base ImageSR model")
+    else:
+        raise ValueError("weights must point to ImageSR GGUF, ConvRot Safetensors or a TorchAO directory")
     pipeline = KandinskyImageSRPipeline.from_pretrained(model, transformer=transformer, dtype=torch.bfloat16)
     pipeline.vae.to(device)
     return pipeline

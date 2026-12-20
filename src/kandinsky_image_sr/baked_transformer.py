@@ -21,20 +21,6 @@ from diffusers.models.transformers.transformer_kandinsky import (
 )
 
 
-class _MPSSafeLayerNorm(nn.LayerNorm):
-    """Non-affine LayerNorm that avoids the macOS 27 Metal assertion on null weight/bias buffers."""
-
-    def __init__(self, normalized_shape: int, eps: float = 1e-5) -> None:
-        super().__init__(normalized_shape, eps=eps, elementwise_affine=False)
-
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if input.device.type == "mps":
-            diff = input - input.mean(dim=-1, keepdim=True)
-            var = diff.pow(2).mean(dim=-1, keepdim=True)
-            return diff * torch.rsqrt(var + self.eps)
-        return super().forward(input)
-
-
 class KandinskyImageSRBakedBlock(nn.Module):
     """Kandinsky 5 visual block with zero-text cross-attention replaced by a table."""
 
@@ -51,9 +37,9 @@ class KandinskyImageSRBakedBlock(nn.Module):
         self.visual_modulation = None if baked_visual_modulation else Kandinsky5Modulation(time_dim, model_dim, 9)
         table = torch.zeros(num_timesteps, 6 * model_dim, dtype=torch.bfloat16) if baked_visual_modulation else None
         self.register_buffer("visual_modulation_table", table)
-        self.self_attention_norm = _MPSSafeLayerNorm(model_dim)
+        self.self_attention_norm = nn.LayerNorm(model_dim, elementwise_affine=False)
         self.self_attention = Kandinsky5Attention(model_dim, head_dim)
-        self.feed_forward_norm = _MPSSafeLayerNorm(model_dim)
+        self.feed_forward_norm = nn.LayerNorm(model_dim, elementwise_affine=False)
         self.feed_forward = Kandinsky5FeedForward(model_dim, ff_dim)
         self.register_buffer("xattn_bias_table", torch.zeros(num_timesteps, model_dim, dtype=torch.float32))
 
@@ -121,6 +107,7 @@ class KandinskyImageSRBakedTransformer3DModel(ModelMixin, ConfigMixin):
         baked_timesteps: tuple[float, ...] | list[float] = (0.15, 0.244),
         baked_latent_size: int = 128,
         baked_visual_modulation: bool = False,
+        flash_layout: list[list[int]] | None = None,
     ) -> None:
         super().__init__()
         if not baked_timesteps:
@@ -148,23 +135,33 @@ class KandinskyImageSRBakedTransformer3DModel(ModelMixin, ConfigMixin):
                 for _ in range(num_visual_blocks)
             ]
         )
+        if flash_layout is not None:
+            if len(flash_layout) != num_visual_blocks or num_visual_blocks != 47 or not baked_visual_modulation:
+                raise ValueError("Flash requires 47 blocks and baked visual modulation")
+            self.bridge = nn.Linear(model_dim, model_dim, bias=False)
+            self.register_buffer("bridge_bias", torch.zeros(model_dim, dtype=torch.float32))
+            for block, (heads, width) in zip(self.visual_transformer_blocks, flash_layout, strict=True):
+                attn = block.self_attention
+                del attn.to_query, attn.to_key, attn.to_value
+                inner = heads * head_dim
+                attn.qkv = nn.Linear(model_dim, inner * 3)
+                attn.out_layer = nn.Linear(inner, model_dim)
+                block.feed_forward = Kandinsky5FeedForward(model_dim, width)
         self.out_layer = Kandinsky5OutLayer(model_dim, time_dim, out_visual_dim, patch_size)
-        self.out_layer.norm = _MPSSafeLayerNorm(model_dim, eps=self.out_layer.norm.eps)
         self.register_buffer("time_embed_table", torch.zeros(len(self.baked_timesteps), time_dim, dtype=torch.float32))
 
     @torch.no_grad()
     def bake_visual_modulation(self) -> None:
-        """Precompute the BF16 block modulation for every supported timestep on CPU or MPS."""
+        """Precompute the BF16 block modulation for every supported timestep on CUDA."""
         if self.config.baked_visual_modulation:
             return
-        device_type = self.time_embed_table.device.type
         visual_dtype = next(self.visual_embeddings.parameters()).dtype
-        if device_type not in ("cpu", "mps") or visual_dtype != torch.bfloat16:
-            raise ValueError("Load the ImageSR transformer in BF16 on CPU or MPS before baking modulation")
+        if self.time_embed_table.device.type != "cuda" or visual_dtype != torch.bfloat16:
+            raise ValueError("Load the ImageSR transformer in BF16 on CUDA before baking modulation")
         tables = []
         for block in self.visual_transformer_blocks:
             # Evaluate one timestep at a time to match the normal one-tile path.
-            with torch.autocast(device_type, dtype=torch.bfloat16):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
                 rows = [block.visual_modulation(embedding) for embedding in self.time_embed_table.split(1)]
             attention, _, feed_forward = torch.cat(rows).chunk(3, dim=-1)
             tables.append(torch.cat((attention, feed_forward), dim=-1))
@@ -196,7 +193,10 @@ class KandinskyImageSRBakedTransformer3DModel(ModelMixin, ConfigMixin):
         baked_timestep_indices: torch.Tensor | None = None,
     ) -> Transformer2DModelOutput | torch.Tensor:
         del encoder_hidden_states, pooled_projections, text_rope_pos
-        if hidden_states.shape[2:4] != (self.baked_latent_size, self.baked_latent_size):
+        if self.config.flash_layout is None and hidden_states.shape[2:4] != (
+            self.baked_latent_size,
+            self.baked_latent_size,
+        ):
             raise ValueError(
                 f"baked transformer expects {self.baked_latent_size}x{self.baked_latent_size} latents, "
                 f"got {tuple(hidden_states.shape[2:4])}"
@@ -204,12 +204,12 @@ class KandinskyImageSRBakedTransformer3DModel(ModelMixin, ConfigMixin):
         if self.config.baked_visual_modulation:
             device_type = hidden_states.device.type
             if (
-                device_type not in ("cpu", "mps")
+                device_type not in ("cpu", "cuda", "mps")
                 or hidden_states.dtype != torch.bfloat16
                 or not torch.is_autocast_enabled(device_type)
                 or torch.get_autocast_dtype(device_type) != torch.bfloat16
             ):
-                raise ValueError("The baked modulation bundle requires BF16 autocast on CPU or MPS")
+                raise ValueError("The baked modulation bundle requires BF16 autocast on CPU, CUDA, or MPS")
             if hidden_states.shape[0] != 1:
                 raise ValueError("The baked modulation bundle requires one tile per transformer call")
         # The tiled pipeline resolves its scalar timestep on the host once.
@@ -217,6 +217,11 @@ class KandinskyImageSRBakedTransformer3DModel(ModelMixin, ConfigMixin):
             self._timestep_indices(timestep) if baked_timestep_indices is None else baked_timestep_indices
         )
         time_embed = self.time_embed_table.index_select(0, timestep_indices)
+        if self.config.flash_layout is not None or getattr(self, "accelerated", False):
+            from .fast import predict
+
+            output = predict(self, hidden_states, timestep_indices, time_embed)
+            return Transformer2DModelOutput(sample=output) if return_dict else output
         visual_embed = self.visual_embeddings(hidden_states)
         visual_shape = visual_embed.shape[:-1]
         visual_rope = self.visual_rope_embeddings(visual_shape, visual_rope_pos, scale_factor)

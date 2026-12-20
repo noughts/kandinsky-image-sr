@@ -46,11 +46,15 @@ def test_square_image_center_crops_and_resizes(benchmark: ModuleType) -> None:
     assert square.getpixel((0, 32)) == (0, 0, 0)
 
 
-def test_markdown_table_formats_median_seconds(benchmark: ModuleType) -> None:
+def test_markdown_table_has_one_time_column_per_backend(benchmark: ModuleType) -> None:
+    backends = [benchmark.AttentionBackend.NATIVE, benchmark.AttentionBackend.FLASH]
     case = benchmark.BenchmarkCase(input_size=1024, upscale_factor=2)
-    results = [benchmark.BenchmarkResult(case=case, tile_grid=(3, 3), seconds=[3.0, 1.0, 2.0])]
+    results = [
+        benchmark.BenchmarkResult(case=case, backend=backend, tile_grid=(3, 3), seconds=[3.0, 1.0, 2.0 + index])
+        for index, backend in enumerate(backends)
+    ]
 
-    table = benchmark.markdown_table(results).splitlines()
+    table = benchmark.markdown_table(results, backends).splitlines()
 
-    assert table[0] == "| Input resolution | Upscale | Output resolution | Tile grid | Time, s |"
-    assert table[2] == "| 1K (1024 \u00d7 1024) | \u00d72 | 2K (2048 \u00d7 2048) | 3 \u00d7 3 | 2.00 |"
+    assert table[0] == "| Input resolution | Upscale | Output resolution | Tile grid | SDPA, s | FlashAttention-2, s |"
+    assert table[2] == "| 1K (1024 \u00d7 1024) | \u00d72 | 2K (2048 \u00d7 2048) | 3 \u00d7 3 | 2.00 | 3.00 |"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -109,6 +110,24 @@ def test_model_dtype_follows_visual_path_for_mixed_precision_transformer() -> No
     assert pipe._model_dtype() == torch.bfloat16
 
 
-def test_default_overlap_is_008() -> None:
+def test_parallel_tile_predictions_keep_input_order(monkeypatch) -> None:
     pipe = make_pipeline()
-    assert pipe.config.overlap == pytest.approx(0.08)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+
+    def infer(pixels, _timestep, _device, _index):
+        assert torch.is_inference_mode_enabled()
+        return pixels
+
+    monkeypatch.setattr(pipe, "_infer_tiles", infer)
+    device = torch.device("cpu")
+    replica = SimpleNamespace(_execution_device=device, _infer_tiles=infer)
+    chunks = [[(0, i)] for i in range(5)]
+
+    def prepare(chunk):
+        return torch.tensor(chunk)
+
+    with torch.inference_mode():
+        results = list(pipe._tile_predictions(iter(chunks), prepare, 0.15, device, None, replica))
+    assert [chunk for chunk, _ in results] == chunks
+    for chunk, prediction in results:
+        torch.testing.assert_close(prediction, torch.tensor(chunk))

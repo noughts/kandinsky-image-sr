@@ -59,7 +59,7 @@ def _write_rgb(handle: BinaryIO, image: Image.Image) -> None:
 
     # Sync-flushed raw blocks concatenate into one zlib stream. Only the tail
     # carries the final bit and the checksum of the complete filtered image.
-    cpus = os.cpu_count() or 1
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     checksum = 1
     with ThreadPoolExecutor(max_workers=min(_MAX_WORKERS, cpus, len(starts))) as pool:
         for block, adler, size in pool.map(compress, starts):

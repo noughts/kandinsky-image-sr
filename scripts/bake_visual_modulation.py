@@ -17,7 +17,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="Local ImageSR Diffusers bundle")
     parser.add_argument("--output", type=Path, required=True, help="New Diffusers bundle directory")
-    parser.add_argument("--device", default="mps")
+    parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
     if args.output.exists():
         parser.error(f"output already exists: {args.output}")

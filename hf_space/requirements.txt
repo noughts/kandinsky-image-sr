@@ -1,0 +1,8 @@
+accelerate>=1.7,<2
+diffusers==0.41.0
+huggingface-hub>=1.32,<2
+Pillow>=10
+safetensors>=0.8,<0.9
+spaces
+torch>=2.10,<2.14
+transformers>=5.20,<6
