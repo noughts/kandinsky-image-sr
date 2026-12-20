@@ -12,7 +12,6 @@ import os
 import threading
 import time
 from contextlib import asynccontextmanager
-from typing import Literal
 
 import torch
 from diffusers import AutoencoderTiny
@@ -219,11 +218,13 @@ def ping() -> Response:
 @app.post("/upscale")
 async def upscale(
     request: Request,
-    upscale_factor: Literal[1, 2, 4] = Query(4),
+    upscale_factor: int = Query(4),
     creativity: int = Query(4, ge=0, le=8),
     taef1: bool = Query(False),
     output_format: str | None = Query(None, alias="format"),
 ) -> Response:
+    if upscale_factor not in (1, 2, 4):
+        raise HTTPException(status_code=400, detail="upscale_factor must be 1, 2, or 4")
     if not _state.get("ready"):
         raise HTTPException(status_code=503, detail="Model is still initializing")
     raw_bytes = await request.body()
