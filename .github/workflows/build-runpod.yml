@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - hypergravity/calm-crest-2423
+      - main
     paths:
       - runpod_server/**
       - .github/workflows/build-runpod.yml
@@ -32,6 +32,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
@@ -39,5 +42,7 @@ jobs:
           file: runpod_server/Dockerfile
           push: true
           tags: |
-            ghcr.io/noughts/kandinsky-image-sr-runpod:latest
-            ghcr.io/noughts/kandinsky-image-sr-runpod:${{ github.sha }}
+            ghcr.io/${{ github.repository }}-runpod:latest
+            ghcr.io/${{ github.repository }}-runpod:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

@@ -45,6 +45,81 @@ visual modulation for 26 timesteps.
 For video upscaling, see **Kandinsky 6.0 Video Super-Resolution**.
 [Demo](https://huggingface.co/spaces/kandinskylab/Kandinsky-6.0-VSR-Demo) · [Model](https://huggingface.co/kandinskylab/Kandinsky-6.0-VSR-2.0-distilled2steps-Diffusers) · [GitHub](https://github.com/kandinskylab/kandinsky-video-sr)
 
+## RunPod Serverless
+
+Deploy as a RunPod Serverless **Load Balancer** endpoint using `ghcr.io/noughts/kandinsky-image-sr-runpod:latest`
+(PyTorch `2.13.0+cu132`, Triton, NATTEN `0.21.7`). Send raw image bytes to `POST /upscale` and receive JPEG bytes
+(`image/jpeg`, `JPEG_QUALITY=92` by default). Response headers include `X-Inference-Ms`, `X-Encode-Ms`,
+`X-Peak-Vram-Mb`, `X-Input-Size`, `X-Output-Size`, `X-Vae`, and `X-Natten`.
+
+Set `workers.min: 0` so workers start on demand and stop after `idleTimeout` seconds with zero idle spend.
+(`runpodctl` 2.9.0 points to the retired `rest.runpod.io/v1` API; use REST API v2 `https://api.runpod.io/v2` below.)
+
+### 1. Create an endpoint
+
+Image defaults set `ACCELERATE=1`, `WARMUP=1`, `PRELOAD_TAEF1=0`, and `JPEG_QUALITY=92`.
+Pass `"PRELOAD_TAEF1": "1"` only if you plan to call `?taef1=true`.
+Keep `PORT`, `PORT_HEALTH`, and `HEALTH_CHECK_PATH` in `env` because RunPod's Load Balancer defaults to port 80.
+
+**2B highest quality (`Flash 2B + FLUX`, recommended balance):**
+
+```bash
+curl -X POST https://api.runpod.io/v2/serverless \
+  -H "Authorization: Bearer $RUNPOD_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "name": "kandinsky-imagesr-flash-4090",
+    "type": "LOAD_BALANCER",
+    "image": "ghcr.io/noughts/kandinsky-image-sr-runpod:latest",
+    "disk": 30,
+    "ports": ["8000/http"],
+    "env": {
+      "PORT": "8000",
+      "PORT_HEALTH": "8000",
+      "HEALTH_CHECK_PATH": "/ping",
+      "MODEL_ID": "kandinskylab/Kandinsky-ImageSR-2.0-Flash"
+    },
+    "gpu": { "pools": ["ADA_24"], "count": 1, "minCudaVersion": "13.0" },
+    "scaling": { "type": "REQUEST_COUNT", "requestCount": 1 },
+    "workers": { "min": 0, "max": 1, "idleTimeout": 30 },
+    "flashboot": "FLASHBOOT"
+  }'
+```
+
+**4B highest quality (`Original 4B + FLUX`, maximum fidelity):**
+
+Use the same request with `"name": "kandinsky-imagesr-orig4b-4090"`, `"disk": 40`, and
+`"MODEL_ID": "kandinskylab/Kandinsky-ImageSR-2.0"`.
+
+### 2. Upscale an image (binary in → JPEG out)
+
+Both endpoints accept the same request; `taef1=false` selects the highest-quality FLUX VAE.
+
+```bash
+# Default x4, creativity=4, FLUX VAE (highest quality)
+curl -X POST "https://<ENDPOINT_ID>.api.runpod.ai/upscale?upscale_factor=4&creativity=4&taef1=false" \
+  -H "Authorization: Bearer $RUNPOD_API_KEY" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @input.png \
+  --output output.jpg
+```
+
+Optional query parameters:
+- `upscale_factor`: `1`, `2`, or `4` (default `4`)
+- `creativity`: `0`–`8` (default `4`)
+- `taef1`: `false` for FLUX VAE (highest quality, default) or `true` for the faster lossy TAEF1 VAE
+
+### 3. Measured latency & cost (RTX 4090, ×4 JPEG, FLUX VAE)
+
+| Resolution (×4) | **4B + FLUX** (`infer` / cost) | **2B Flash + FLUX** (`infer` / cost) |
+|---|---|---|
+| 256² → 1024² | 0.58 s / `$0.00022`/img | 0.44 s / `$0.00016`/img |
+| 512² → 2048² | 5.02 s / `$0.00187`/img | 2.43 s / `$0.00091`/img |
+| 1024² → 4096² | 14.09 s / `$0.00524`/img | 9.58 s / `$0.00357`/img |
+
+Costs are computed from median warm `infer` time at the `$1.34/hr` catalog rate (excluding `idleTimeout` wait).
+Peak VRAM on RTX 4090: ~11.5 GB (4B + FLUX) / ~8.1 GB (2B Flash + FLUX) at 4096².
+
 ## Kandinsky ImageSR 2.0 Flash
 
 [Watch Flash](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash/blob/main/assets/flash.mp4) · [Raw measurements](https://huggingface.co/kandinskylab/Kandinsky-ImageSR-2.0-Flash/blob/main/assets/benchmark.json)
