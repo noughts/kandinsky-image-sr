@@ -36,11 +36,10 @@ RUN pip install \
     "uvicorn[standard]>=0.30"
 
 WORKDIR /app
-COPY pyproject.toml LICENSE ./
+COPY pyproject.toml LICENSE README.md ./
 COPY src ./src
 RUN pip install --no-deps .
 
-COPY README.md ./
 COPY runpod_server ./runpod_server
 
 EXPOSE 8000
