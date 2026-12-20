@@ -25,14 +25,7 @@ MODEL_ID = os.environ.get("MODEL_ID", "kandinskylab/Kandinsky-ImageSR-2.0-Flash"
 ACCELERATE = os.environ.get("ACCELERATE", "1") == "1"
 PRELOAD_TAEF1 = os.environ.get("PRELOAD_TAEF1", "1") == "1"
 WARMUP = os.environ.get("WARMUP", "1") == "1"
-DEFAULT_OUTPUT_FORMAT = os.environ.get("DEFAULT_OUTPUT_FORMAT", "png").lower()
-
-_FORMAT_INFO: dict[str, tuple[str, str]] = {
-    "png": ("PNG", "image/png"),
-    "jpeg": ("JPEG", "image/jpeg"),
-    "jpg": ("JPEG", "image/jpeg"),
-    "webp": ("WEBP", "image/webp"),
-}
+JPEG_QUALITY = int(os.environ.get("JPEG_QUALITY", "92"))
 
 _lock = threading.Lock()
 _state: dict[str, object] = {"ready": False, "error": None}
@@ -47,16 +40,10 @@ def _check_natten() -> tuple[bool, str | None]:
         return False, None
 
 
-def _encode_image(image: Image.Image, output_format: str) -> tuple[bytes, str]:
-    pil_format, media_type = _FORMAT_INFO[output_format]
+def _encode_jpeg(image: Image.Image) -> bytes:
     buf = io.BytesIO()
-    if pil_format == "JPEG":
-        image.convert("RGB").save(buf, format=pil_format, quality=92)
-    elif pil_format == "WEBP":
-        image.save(buf, format=pil_format, quality=92)
-    else:
-        image.save(buf, format=pil_format, compress_level=1)
-    return buf.getvalue(), media_type
+    image.convert("RGB").save(buf, format="JPEG", quality=JPEG_QUALITY)
+    return buf.getvalue()
 
 
 def _run_upscale(
@@ -64,20 +51,11 @@ def _run_upscale(
     upscale_factor: int,
     creativity: int,
     use_taef1: bool,
-    output_format: str | None,
-) -> tuple[bytes, str, dict[str, str]]:
+) -> tuple[bytes, dict[str, str]]:
     t_total_start = time.perf_counter()
     with Image.open(io.BytesIO(raw_bytes)) as opened:
-        input_format = (opened.format or "").lower()
         input_image = opened.convert("RGB")
     input_size = input_image.size
-
-    if output_format is None:
-        resolved_fmt = input_format if input_format in _FORMAT_INFO else DEFAULT_OUTPUT_FORMAT
-    else:
-        resolved_fmt = output_format.lower()
-    if resolved_fmt not in _FORMAT_INFO:
-        raise HTTPException(status_code=400, detail=f"Unsupported output format: {resolved_fmt}")
 
     pipe: KandinskyImageSRPipeline = _state["pipe"]  # type: ignore[assignment]
     flux_vae = _state["flux_vae"]
@@ -104,7 +82,7 @@ def _run_upscale(
 
     out_image = result.images[0]
     t_enc_start = time.perf_counter()
-    encoded, media_type = _encode_image(out_image, resolved_fmt)
+    encoded = _encode_jpeg(out_image)
     enc_ms = (time.perf_counter() - t_enc_start) * 1000.0
     total_ms = (time.perf_counter() - t_total_start) * 1000.0
 
@@ -120,7 +98,7 @@ def _run_upscale(
         "X-Vae": vae_name,
         "X-Natten": str(_state["natten_version"] or "none"),
     }
-    return encoded, media_type, headers
+    return encoded, headers
 
 
 def _load_models() -> None:
@@ -221,7 +199,6 @@ async def upscale(
     upscale_factor: int = Query(4),
     creativity: int = Query(4, ge=0, le=8),
     taef1: bool = Query(False),
-    output_format: str | None = Query(None, alias="format"),
 ) -> Response:
     if upscale_factor not in (1, 2, 4):
         raise HTTPException(status_code=400, detail="upscale_factor must be 1, 2, or 4")
@@ -230,7 +207,5 @@ async def upscale(
     raw_bytes = await request.body()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Request body must contain raw image bytes")
-    encoded, media_type, headers = await asyncio.to_thread(
-        _run_upscale, raw_bytes, upscale_factor, creativity, taef1, output_format
-    )
-    return Response(content=encoded, media_type=media_type, headers=headers)
+    encoded, headers = await asyncio.to_thread(_run_upscale, raw_bytes, upscale_factor, creativity, taef1)
+    return Response(content=encoded, media_type="image/jpeg", headers=headers)
